@@ -412,6 +412,9 @@ export function evaluateActivePositionStepA(input: {
       ((!hasNetFlux || flowSnapExit!.netFluxJ === 0) && hasPeclet && flowSnapExit!.pecletNumber! < 0)
     : (hasNetFlux && flowSnapExit!.netFluxJ! > 0) ||
       ((!hasNetFlux || flowSnapExit!.netFluxJ === 0) && hasPeclet && flowSnapExit!.pecletNumber! > 0);
+  const decisiveFluxReversal = isCall
+    ? fluxFlippedAgainst && (exitChi <= 0.46 || exitPe <= -0.35)
+    : fluxFlippedAgainst && (exitChi >= 0.54 || exitPe >= 0.35);
   const hasPostEntryBarElapsed = nowTs > (activePos.openedTs || 0) || isNewBarAfterEntry;
 
   const resolvedPrevLow =
@@ -626,8 +629,9 @@ export function evaluateActivePositionStepA(input: {
     (!posCandle || isNewBarAfterEntry) &&
     hasPostEntryBarElapsed &&
     !(isAlignedTrendRegime && onFavorableSideOfVwap && rawHeldMin < 15) &&
+    !onFavorableSideOfVwap &&
     (activePos.peakFavorableSpotMfePct ?? 0) >= 0.20 &&
-    fluxFlippedAgainst
+    decisiveFluxReversal
   ) {
     closePosition("BOUNDARY_FLUX_REVERSAL_LOCK");
   }

@@ -1055,6 +1055,8 @@ export async function evaluateTradeSignals(
           netGex: setupEval.resolvedNetGex,
           flowSnapshot: flowSnap,
           directionHint: candidateBto.contractType,
+          candleHigh: latest5mCandle?.high,
+          candleLow: latest5mCandle?.low,
         });
 
         const alphaScore = scoreSetupExpectancy({
@@ -1512,9 +1514,9 @@ export async function evaluateAllActivePositions(params?: {
       const res = await evaluateTradeSignals({
         ticker,
         spotPrice: spot,
-        callWall: 0,
-        putWall: 0,
-        zeroGamma: 0,
+        callWall: pos.callWall ?? 0,
+        putWall: pos.putWall ?? 0,
+        zeroGamma: pos.zeroGamma ?? 0,
         contracts,
         webhookUrl: params?.webhookUrl,
         signal: params?.signal,

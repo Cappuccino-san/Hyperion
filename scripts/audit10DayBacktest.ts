@@ -24,6 +24,12 @@ import {
   DailyTradeStore,
   OptionTradePosition,
 } from "../lib/tradeSignalEngine";
+import {
+  MIN_REALISTIC_OPTION_IV,
+  repriceOptionBSExact,
+  solveImpliedVol,
+} from "../lib/execution/optionPricing";
+import { computeLocalMtfDivergence } from "../lib/divergenceDetector";
 import { computeBarFlowGammaVwapSeries } from "../lib/flowGammaVwap";
 import {
   classifyMarketRegime,
@@ -122,6 +128,8 @@ function selectRegimeAdaptiveBacktestContract(params: {
   atmIv: number;
   target1Spot: number;
   target2Spot: number;
+  stopLossSpot: number;
+  atr5m?: number;
   callWall: number;
   putWall: number;
   isAfternoon: boolean;
@@ -139,6 +147,8 @@ function selectRegimeAdaptiveBacktestContract(params: {
     atmIv,
     target1Spot,
     target2Spot,
+    stopLossSpot,
+    atr5m,
     callWall,
     putWall,
     isAfternoon,
@@ -151,6 +161,8 @@ function selectRegimeAdaptiveBacktestContract(params: {
   const isCall = direction === "LONG";
   const strikeStep = spot < 250 ? 0.5 : 1;
   const maxOtmDist = Math.min(3.5, spot * 0.0045);
+  const spotStopDist = Math.abs(spot - stopLossSpot);
+  const effectiveAtr5m = typeof atr5m === "number" && Number.isFinite(atr5m) && atr5m > 0 ? atr5m : 0;
   const minOptionDelta = resolveMinOptionDelta({
     regime,
     absImpulsePeclet,
@@ -174,6 +186,7 @@ function selectRegimeAdaptiveBacktestContract(params: {
   const primaryCandidates: ContractCandidateInput[] = [];
   const highIvFallbackCandidates: ContractCandidateInput[] = [];
   let hasPricedOutNearAtm = false;
+  let hasRejectedFragileNearAtm0Dte = false;
   const metaByKey = new Map<
     string,
     { strike: number; dteDays: number; remainingYears: number; quote: ReturnType<typeof priceOptionWithSkew> }
@@ -207,8 +220,6 @@ function selectRegimeAdaptiveBacktestContract(params: {
         continue;
       }
       if (isCall && callWall > spot && strike > callWall) continue;
-      const putFloorBuf = Math.max(0.5, spot * 0.0027);
-      if (!isCall && putWall > 0 && putWall < spot && strike < putWall - putFloorBuf) continue;
 
       const quote = priceOptionWithSkew({
         spot,
@@ -233,6 +244,47 @@ function selectRegimeAdaptiveBacktestContract(params: {
         spreadPct <= 0.24
       ) {
         const passesPrimary = absDelta >= minOptionDelta && otmDist <= maxOtmDist;
+        const putFloorBuf = dteDays === 0 && !passesPrimary ? 0 : Math.max(0.5, spot * 0.0027);
+        if (!isCall && putWall > 0 && putWall < spot && strike < putWall - putFloorBuf) {
+          if (dteDays === 0) hasRejectedFragileNearAtm0Dte = true;
+          continue;
+        }
+        if (dteDays === 0 && !passesPrimary && target2Spot > 0) {
+          if (isCall && target2Spot > spot && strike > Math.ceil(target2Spot)) {
+            hasRejectedFragileNearAtm0Dte = true;
+            continue;
+          }
+          if (!isCall && target2Spot < spot && strike < Math.floor(target2Spot)) {
+            hasRejectedFragileNearAtm0Dte = true;
+            continue;
+          }
+        }
+        if (
+          dteDays === 0 &&
+          effectiveAtr5m > 0 &&
+          spotStopDist > 0 &&
+          0.5 * effectiveAtr5m < spotStopDist * 0.90
+        ) {
+          const candAskIv = solveImpliedVol(quote.ask, spot, strike, remainingYears, isCall);
+          const adverseSpot = isCall
+            ? spot - 0.5 * effectiveAtr5m
+            : spot + 0.5 * effectiveAtr5m;
+          const tAdverse = Math.max(1 / 525600, remainingYears - 5 / (252 * 390));
+          const bsAdverseMid = repriceOptionBSExact(adverseSpot, strike, tAdverse, candAskIv, isCall);
+          const halfSpread = Math.max(0.01, (quote.ask - quote.bid) / 2);
+          const modeledAdverseBid = Math.max(0.01, bsAdverseMid - halfSpread);
+          const rawHardStop = Math.max(
+            0.05,
+            quote.ask * (1 - DEFAULT_HARD_OPTION_STOP_LOSS_PCT / 100)
+          );
+          const hardStopBid = Number(
+            (Math.round((rawHardStop + Number.EPSILON) * 100) / 100).toFixed(2)
+          );
+          if (modeledAdverseBid <= hardStopBid) {
+            hasRejectedFragileNearAtm0Dte = true;
+            continue;
+          }
+        }
         const key = `${dteDays}:${strike}`;
         const candObj: ContractCandidateInput = {
           contract: {
@@ -270,7 +322,7 @@ function selectRegimeAdaptiveBacktestContract(params: {
   const usingHighIvFallback =
     primaryCandidates.length === 0 &&
     highIvFallbackCandidates.length > 0 &&
-    hasPricedOutNearAtm &&
+    (hasPricedOutNearAtm || hasRejectedFragileNearAtm0Dte) &&
     regime !== "POS_GAMMA_PIN";
   const candidatePool = primaryCandidates.length > 0
     ? primaryCandidates
@@ -886,6 +938,9 @@ async function run10DaySniperAudit() {
           const exitImpPeBt = exitFlow?.impulsePeclet ?? exitPeBt;
           const exitFlux = exitFlow?.netFluxJ ?? 0;
           const fluxFlippedAgainst = isCall ? exitFlux < 0 : exitFlux > 0;
+          const decisiveFluxReversalBt = isCall
+            ? fluxFlippedAgainst && (exitChi <= 0.46 || exitPeBt <= -0.35)
+            : fluxFlippedAgainst && (exitChi >= 0.54 || exitPeBt >= 0.35);
           const optStopEval = evaluateOptionRiskStop({
             entryPrice: activePosition.entryAsk,
             currentPrice: advBarQuote.bid,
@@ -988,6 +1043,21 @@ async function run10DaySniperAudit() {
               optStopEval.reason === "OPTION_STALL_STOP_25"
                 ? `OPTION STALL STOP HIT (-${optStopEval.activeStopLossPct}% 75M THETA CAP)`
                 : "OPTION HARD STOP HIT (-45% MAX LOSS)";
+            const dirMove = isCall ? exitSpot - activePosition.entrySpot : activePosition.entrySpot - exitSpot;
+            outcomeR = Number((dirMove / initialRisk).toFixed(2));
+          }
+          // 2B2. Canonical BOUNDARY_FLUX_REVERSAL_LOCK (100% live bracketStateMachine 1B parity)
+          else if (
+            heldMinutes >= 5 &&
+            !(isAlignedTrendRegime && onFavorableSideOfVwap && heldMinutes < 15) &&
+            !onFavorableSideOfVwap &&
+            runningPeakSpotMfePct >= 0.20 &&
+            decisiveFluxReversalBt
+          ) {
+            exitTriggered = true;
+            exitSpot = bar.close;
+            limitFillOptionPrice = Number(Math.max(0.05, curCloseQuote.bid).toFixed(2));
+            exitReason = "BOUNDARY_FLUX_REVERSAL_LOCK";
             const dirMove = isCall ? exitSpot - activePosition.entrySpot : activePosition.entrySpot - exitSpot;
             outcomeR = Number((dirMove / initialRisk).toFixed(2));
           }
@@ -1307,8 +1377,23 @@ async function run10DaySniperAudit() {
           const dFlux6 = flowSnap?.deltaNetFlux6Bar ?? 0;
           const barBody = bar.close - bar.open;
 
-          let bullDiv5m = recentLow4 <= fvwap - 1.25 * sigma && bar.close > bar.open;
-          let bearDiv5m = recentHigh4 >= fvwap + 1.25 * sigma && bar.close < bar.open;
+          const localDiv = computeLocalMtfDivergence(
+            priorBars.map((b) => ({
+              ts: b.ts,
+              open: b.open,
+              high: b.high,
+              low: b.low,
+              close: b.close,
+              volume: 10000,
+            })),
+            bar.ts
+          );
+          let bullDiv5m =
+            localDiv.divergence5m === "BULL" ||
+            (recentLow4 <= fvwap - 1.25 * sigma && bar.close > bar.open);
+          let bearDiv5m =
+            localDiv.divergence5m === "BEAR" ||
+            (recentHigh4 >= fvwap + 1.25 * sigma && bar.close < bar.open);
           for (let look = 1; look <= 6 && idx - look >= 1; look++) {
             const pb = sessionBars[idx - look];
             const pf = sessionFlow[idx - look];
@@ -1360,6 +1445,7 @@ async function run10DaySniperAudit() {
                     impPe <= -1.2 &&
                     (flowSnap?.netFluxJ ?? 0) < 0 &&
                     dFlux6 <= 0 &&
+                    zVwap >= -1.75 &&
                     !bullDiv5m &&
                     !(lowerWickRatio >= 0.45 && bar.close >= bar.open)
                   : !candidate.setupName.includes("Rejection") ||
@@ -1421,6 +1507,9 @@ async function run10DaySniperAudit() {
                 candTarget2 = Number((bar.close - risk * 2.5).toFixed(2));
               }
             }
+            const barAtr = flowSnap?.atr5m ?? Math.max(bar.close * 0.0015, bar.high - bar.low);
+            const isFreshBullVwapFlip = bar.open <= fvwap + barAtr * 0.15 && bar.close > fvwap;
+            const isFreshBearVwapFlip = bar.open >= fvwap - barAtr * 0.15 && bar.close < fvwap;
             if (
               !candDir &&
               bar.totalMinutes >= 600 &&
@@ -1429,12 +1518,14 @@ async function run10DaySniperAudit() {
               bar.close > bar.sma34 &&
               bar.close > bar.open &&
               prevBar.close > prevBar.open &&
-              (flowSnap?.ceilingShareChi ?? 0.5) >= 0.58 &&
+              (flowSnap?.ceilingShareChi ?? 0.5) >= 0.60 &&
               impChi >= 0.68 &&
               impPe >= 2.2 &&
               (flowSnap?.netFluxJ ?? 0) > 0 &&
               dFlux6 > 0 &&
+              !bearDiv5m &&
               zVwap <= 1.05 &&
+              Math.abs(bar.close - fvwap) <= barAtr * (isFreshBullVwapFlip ? 1.25 : 0.90) &&
               barBody <= barAdaptive.maxSignalBarBody &&
               causalCallWall - bar.close >= barAdaptive.minWallRoom
             ) {
@@ -1453,12 +1544,14 @@ async function run10DaySniperAudit() {
               bar.close < bar.sma34 &&
               bar.close < bar.open &&
               prevBar.close < prevBar.open &&
-              (flowSnap?.ceilingShareChi ?? 0.5) <= 0.42 &&
+              (flowSnap?.ceilingShareChi ?? 0.5) <= 0.40 &&
               impChi <= 0.32 &&
               impPe <= -2.2 &&
               (flowSnap?.netFluxJ ?? 0) < 0 &&
               dFlux6 < 0 &&
+              !bullDiv5m &&
               zVwap >= -1.05 &&
+              Math.abs(bar.close - fvwap) <= barAtr * (isFreshBearVwapFlip ? 1.25 : 0.90) &&
               -barBody <= barAdaptive.maxSignalBarBody &&
               bar.close - causalPutWall >= barAdaptive.minWallRoom
             ) {
@@ -1620,6 +1713,8 @@ async function run10DaySniperAudit() {
               netGex: causalNetGex,
               flowSnapshot: flowSnap,
               directionHint: candDir,
+              candleHigh: bar.high,
+              candleLow: bar.low,
             });
 
             const reqMinExpR =
@@ -1683,6 +1778,8 @@ async function run10DaySniperAudit() {
               atmIv: candAtmIv,
               target1Spot: candTarget1,
               target2Spot: candTarget2,
+              stopLossSpot: candStopLoss,
+              atr5m: flowSnap?.atr5m ?? bar.close * 0.0015,
               callWall: causalCallWall,
               putWall: causalPutWall,
               isAfternoon: bar.totalMinutes >= 690,

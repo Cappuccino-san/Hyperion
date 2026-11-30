@@ -857,6 +857,8 @@ export async function runLiveBotTick(): Promise<void> {
             netGex: resolvedLevels?.netGexMillions,
             flowSnapshot: enrichedCandle?.flowSnapshot ?? null,
             historicalSessions,
+            candleHigh: enrichedCandle?.high,
+            candleLow: enrichedCandle?.low,
           });
         }
 

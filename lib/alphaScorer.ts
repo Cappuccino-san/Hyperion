@@ -413,6 +413,8 @@ export interface ClassifyMarketRegimeInput {
   netGex?: number;
   flowSnapshot?: FlowGammaVwapSnapshot | null;
   directionHint?: "CALL" | "PUT";
+  candleHigh?: number;
+  candleLow?: number;
 }
 
 export interface MarketRegimeClassification {
@@ -703,13 +705,24 @@ export function classifyMarketRegime(
   }
 
   // 2. Weak advection (|Pe| < 1.2) or compressed intraday sigma (< 0.085% with |Pe| < 2.0) -> STAND ASIDE
+  const barHigh = input.candleHigh ?? flowSnapshot?.candleHigh;
+  const barLow = input.candleLow ?? flowSnapshot?.candleLow;
+  const barCrossedZeroGamma = Boolean(
+    zeroGamma > 0 &&
+      typeof barHigh === "number" &&
+      typeof barLow === "number" &&
+      barLow <= zeroGamma * 1.001 &&
+      barHigh >= zeroGamma * 0.999
+  );
+  const nearZeroGammaZone =
+    zeroGamma > 0 && (Math.abs(distanceToZeroGammaPct) <= 0.0035 || barCrossedZeroGamma);
   const sigmaPct =
     flowSnapshot?.sigma && safeSpot > 0 ? flowSnapshot.sigma / safeSpot : 1;
   if (
     hasFlowTelemetry &&
     ((absPeclet < 1.2 &&
       !(isPositiveGamma && hasBandOrWallExtremity) &&
-      !((isZeroGammaBullFlip || isZeroGammaBearFlip) && absPeclet >= 0.8) &&
+      !((nearZeroGammaZone && (isZeroGammaBullFlip || isZeroGammaBearFlip)) && absPeclet >= 0.8) &&
       !(isNearWallSqueezeReclaim && absPeclet >= 0.8)) ||
       (sigmaPct < 0.00085 && absPeclet < 2.0 && !hasBandOrWallExtremity))
   ) {
@@ -731,8 +744,6 @@ export function classifyMarketRegime(
   }
 
   // 3. ZERO_GAMMA_FLIP: Reclaiming Zero Gamma + Flow VWAP with 6-bar impulse (dealer re-hedging squeeze)
-  const nearZeroGammaZone =
-    zeroGamma > 0 && Math.abs(distanceToZeroGammaPct) <= 0.0085;
   if (
     (nearZeroGammaZone && (isZeroGammaBullFlip || isZeroGammaBearFlip)) ||
     isNearWallSqueezeReclaim

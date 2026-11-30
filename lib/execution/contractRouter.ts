@@ -207,6 +207,7 @@ export async function selectSmallAccountContract(params: {
     });
     const highIvFallbackCandidates: typeof validCandidates = [];
     let hasPricedOutNearAtm = false;
+    let hasRejectedFragileNearAtm0Dte = false;
     const fallbackMinDelta = Math.min(minOptionDelta, 0.18);
     const normRemEm =
       typeof remainingExpectedMove === "number" && remainingExpectedMove > 0
@@ -319,6 +320,7 @@ export async function selectSmallAccountContract(params: {
           (Math.round((rawHardStop + Number.EPSILON) * 100) / 100).toFixed(2)
         );
         if (modeledAdverseBid <= hardStopBid) {
+          hasRejectedFragileNearAtm0Dte = true;
           continue;
         }
       }
@@ -332,9 +334,21 @@ export async function selectSmallAccountContract(params: {
         continue;
       }
       const floorSupport = normZeroDtePw > 0 && normZeroDtePw < effectiveSpot ? normZeroDtePw : 0;
-      const putFloorBuffer = Math.max(0.5, effectiveSpot * 0.0027);
+      const putFloorBuffer = dte === 0 && !passesPrimaryTier ? 0 : Math.max(0.5, effectiveSpot * 0.0027);
       if (contractType === "PUT" && floorSupport > 0 && c.strike < floorSupport - putFloorBuffer) {
+        if (dte === 0) hasRejectedFragileNearAtm0Dte = true;
         continue;
+      }
+      // Never buy a far-OTM 0DTE fallback contract whose strike is strictly beyond Target 2 ($0 intrinsic even at T2)
+      if (dte === 0 && !passesPrimaryTier && effectiveTarget2 > 0) {
+        if (isCall && effectiveTarget2 > effectiveSpot && c.strike > Math.ceil(effectiveTarget2)) {
+          hasRejectedFragileNearAtm0Dte = true;
+          continue;
+        }
+        if (!isCall && effectiveTarget2 < effectiveSpot && c.strike < Math.floor(effectiveTarget2)) {
+          hasRejectedFragileNearAtm0Dte = true;
+          continue;
+        }
       }
 
       (passesPrimaryTier ? validCandidates : highIvFallbackCandidates).push({
@@ -354,7 +368,7 @@ export async function selectSmallAccountContract(params: {
     const usingHighIvFallback =
       validCandidates.length === 0 &&
       highIvFallbackCandidates.length > 0 &&
-      hasPricedOutNearAtm &&
+      (hasPricedOutNearAtm || hasRejectedFragileNearAtm0Dte) &&
       regime !== "POS_GAMMA_PIN";
     const effectivePreferredDte =
       isShortHorizon0Dte && hasFutureExpirations && preferredDte === "0DTE"

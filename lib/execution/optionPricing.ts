@@ -1049,7 +1049,7 @@ interface CandleCacheEntry {
   candle: Candle5m;
   divergence5m: DivergenceDirection;
   divergence30m: DivergenceDirection;
-  hasStructuralNodes?: boolean;
+  structuralKey: string;
 }
 const candleCache = new Map<string, CandleCacheEntry>();
 
@@ -1065,11 +1065,21 @@ export async function fetchLive5mCandleAndDivergence(
   if (signal?.aborted) {
     return { candle: null, divergence5m: "NO", divergence30m: "NO" };
   }
-  const wantsStructural = Boolean(
-    options?.structuralNodes || (options?.contracts && options.contracts.length > 0)
-  );
-  const cached = candleCache.get(sym);
-  if (cached && Date.now() - cached.ts < 20_000 && (!wantsStructural || cached.hasStructuralNodes)) {
+  const sn = options?.structuralNodes;
+  const gexSign =
+    typeof sn?.netGex === "number" && Number.isFinite(sn.netGex)
+      ? sn.netGex > 0
+        ? "POS"
+        : sn.netGex < 0
+          ? "NEG"
+          : "ZERO"
+      : "NONE";
+  const structuralKey = sn
+    ? `${Number(sn.floorNode ?? 0).toFixed(2)}:${Number(sn.ceilingNode ?? 0).toFixed(2)}:${Number(sn.zeroGamma ?? 0).toFixed(2)}:${gexSign}`
+    : "NONE";
+  const cacheKey = `${sym}|${structuralKey}`;
+  const cached = candleCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < 20_000) {
     return {
       candle: cached.candle,
       divergence5m: cached.divergence5m,
@@ -1125,17 +1135,15 @@ export async function fetchLive5mCandleAndDivergence(
           }
         }
 
-        // Strict causal bar hygiene: drop any currently forming 5m candle so BTO signals,
-        // Flow VWAP, SMA34, and 5m/30m divergences evaluate exclusively on closed bars (zero mid-bar leakage).
+        // Strict causal bar hygiene: drop ALL unclosed entries (both Yahoo's synthetic V=0 live quote tick
+        // AND the currently forming 5m bucket) so BTO/STC signals never evaluate on mid-bar leakage.
         const nowSec = Math.floor(Date.now() / 1000);
-        const closedBars =
-          validBars.length >= 3 && nowSec < validBars[validBars.length - 1].timestamp + 300
-            ? validBars.slice(0, -1)
-            : validBars;
+        const strictlyClosed = validBars.filter((b) => nowSec >= b.timestamp + 300);
+        const closedBars = strictlyClosed.length >= 1 ? strictlyClosed : validBars.slice(0, -1);
 
-        if (closedBars.length >= 2) {
+        if (closedBars.length >= 1) {
           const latest = closedBars[closedBars.length - 1];
-          const prevClosedBar = closedBars[closedBars.length - 2];
+          const prevClosedBar = closedBars.length >= 2 ? closedBars[closedBars.length - 2] : latest;
           const latestEtDate = formatEtIsoDate(new Date(latest.timestamp * 1000));
           const latestBounds = getSessionBoundsEt(latestEtDate);
           const firstSessionRthBar = closedBars.find((b) => {
@@ -1205,15 +1213,15 @@ export async function fetchLive5mCandleAndDivergence(
   if (candle) {
     setBoundedMapEntry(
       candleCache,
-      sym,
+      cacheKey,
       {
         ts: Date.now(),
         candle,
         divergence5m,
         divergence30m,
-        hasStructuralNodes: wantsStructural,
+        structuralKey,
       },
-      MAX_ENGINE_CACHE_ENTRIES
+      Math.max(MAX_ENGINE_CACHE_ENTRIES, 64)
     );
   }
 

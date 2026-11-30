@@ -51,6 +51,8 @@ export interface SessionPlaybookInput {
   flowSnapshot?: FlowGammaVwapSnapshot | null;
   historicalSessions?: DailyTradeStore[];
   directionHint?: "CALL" | "PUT";
+  candleHigh?: number;
+  candleLow?: number;
 }
 
 export interface AttributionBar {
@@ -186,6 +188,8 @@ export function evaluateSessionPlaybook(
     netGex: input.netGex,
     flowSnapshot: input.flowSnapshot,
     directionHint: input.directionHint,
+    candleHigh: input.candleHigh ?? input.flowSnapshot?.candleHigh,
+    candleLow: input.candleLow ?? input.flowSnapshot?.candleLow,
   });
 
   const kingDivPct =
@@ -584,6 +588,8 @@ export function computeFeatureInformationCoefficients(input: {
         zeroDteKing: input.zeroDteKing,
         flowSnapshot: flow,
         directionHint: direction,
+        candleHigh: b.high,
+        candleLow: b.low,
       });
       const localDiv = computeLocalMtfDivergence(priorSlice, b.ts);
       const scored = scoreSetupExpectancy({
@@ -746,6 +752,8 @@ export function discoverIdealSessionSwings(params: {
           zeroDteKing,
           flowSnapshot: flow,
           directionHint: dir,
+          candleHigh: b.high,
+          candleLow: b.low,
         });
         const flowAny = flow as Record<string, unknown> | undefined;
         rawSwings.push({
@@ -853,6 +861,8 @@ export async function runPostMarketAttribution(
       zeroDteKing: input.zeroDteKing,
       flowSnapshot: flow,
       directionHint: pos.contractType,
+      candleHigh: idx >= 0 ? bars[idx]?.high : undefined,
+      candleLow: idx >= 0 ? bars[idx]?.low : undefined,
     });
     const sim =
       idx >= 0
@@ -930,6 +940,8 @@ export async function runPostMarketAttribution(
         zeroGamma: input.zeroGamma ?? flow?.flowVwap ?? b.close,
         zeroDteKing: input.zeroDteKing,
         flowSnapshot: flow,
+        candleHigh: b.high,
+        candleLow: b.low,
       });
       if (regimeInfo.shouldStandAside || (flow && Math.abs(flow.pecletNumber ?? 0) < 1.2)) {
         const dir: "CALL" | "PUT" = b.close >= b.open ? "CALL" : "PUT";

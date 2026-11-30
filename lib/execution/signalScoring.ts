@@ -586,22 +586,32 @@ export function evaluateBtoCandidateSetup(input: {
   const barBody = latest5mCandle ? latest5mCandle.close - latest5mCandle.open : 0;
   const minOpposingWallClearance =
     spotPrice >= 400 ? Math.max(2.25, spotPrice * 0.0032) : spotPrice * 0.0032;
+  const candidatePutWallsBelow = [params.zeroDtePutWall, params.putWall, tacticalPw].filter(
+    (w): w is number => typeof w === "number" && Number.isFinite(w) && w > 0 && w < spotPrice
+  );
   const opposingPutWall =
-    params.zeroDtePutWall && params.zeroDtePutWall > 0 && params.zeroDtePutWall <= spotPrice * 1.005
-      ? params.zeroDtePutWall
-      : tacticalPw > 0
-        ? tacticalPw
-        : putWall > 0
-          ? putWall
-          : 0;
+    candidatePutWallsBelow.length > 0
+      ? Math.max(...candidatePutWallsBelow)
+      : params.zeroDtePutWall && params.zeroDtePutWall > 0 && params.zeroDtePutWall <= spotPrice * 1.005
+        ? params.zeroDtePutWall
+        : tacticalPw > 0
+          ? tacticalPw
+          : putWall > 0
+            ? putWall
+            : 0;
+  const candidateCallWallsAbove = [params.zeroDteCallWall, params.callWall, tacticalCw].filter(
+    (w): w is number => typeof w === "number" && Number.isFinite(w) && w > spotPrice
+  );
   const opposingCallWall =
-    params.zeroDteCallWall && params.zeroDteCallWall > 0 && params.zeroDteCallWall >= spotPrice * 0.995
-      ? params.zeroDteCallWall
-      : tacticalCw > 0
-        ? tacticalCw
-        : callWall > 0
-          ? callWall
-          : 0;
+    candidateCallWallsAbove.length > 0
+      ? Math.min(...candidateCallWallsAbove)
+      : params.zeroDteCallWall && params.zeroDteCallWall > 0 && params.zeroDteCallWall >= spotPrice * 0.995
+        ? params.zeroDteCallWall
+        : tacticalCw > 0
+          ? tacticalCw
+          : callWall > 0
+            ? callWall
+            : 0;
   const hasDecisivePutBreakdown =
     opposingPutWall > 0 &&
     spotPrice < opposingPutWall &&
@@ -734,6 +744,7 @@ export function evaluateBtoCandidateSetup(input: {
     spotPrice < effectiveFlowVwap &&
     spotPrice < effectiveSma34 &&
     isShortGammaOrRedFlux &&
+    divergence5m !== "BULL" &&
     hasAdequatePutRoomToWall &&
     !isFluxExhausted &&
     !hasBullishWickRejection
@@ -978,9 +989,10 @@ export function evaluateBtoCandidateSetup(input: {
       }
     } else if (
       (!isPositiveGammaRegime || Math.abs(currentPe) >= 1.5) &&
-      currentChi >= 0.58 &&
-      currentPe >= 0.85 &&
+      currentChi >= 0.60 &&
+      currentPe >= 1.25 &&
       currentNetFlux > 0 &&
+      divergence5m !== "BEAR" &&
       hasAdequateCallRoomToWall &&
       !isAdvectionBreakoutExhausted &&
       (effectiveZeroGamma <= spotPrice || effectiveZeroGamma - spotPrice >= minZeroGammaClearance) &&
@@ -1021,9 +1033,10 @@ export function evaluateBtoCandidateSetup(input: {
       }
     } else if (
       (!isPositiveGammaRegime || Math.abs(currentPe) >= 1.5) &&
-      currentChi <= 0.42 &&
-      currentPe <= -0.85 &&
+      currentChi <= 0.40 &&
+      currentPe <= -1.25 &&
       currentNetFlux < 0 &&
+      divergence5m !== "BULL" &&
       hasAdequatePutRoomToWall &&
       !isAdvectionBreakdownExhausted &&
       (effectiveZeroGamma <= 0 || effectiveZeroGamma >= spotPrice || spotPrice - effectiveZeroGamma >= minZeroGammaClearance) &&
@@ -1139,6 +1152,7 @@ export function evaluateBtoCandidateSetup(input: {
   const hasBullImpulseReclaim = Boolean(
     !isOpeningRange &&
     etTotalMinutes >= 630 &&
+    divergence5m !== "BEAR" &&
     impChi >= 0.60 &&
     (deltaChi6 >= 0.03 || deltaImpulseChi6 >= 0.06 || deltaFlux6 > 0 || spotPrice >= effectiveFlowVwap || spotPrice >= effectiveSma34) &&
     (deltaFlux6 > 0 || impPe >= 0.40 || spotPrice >= effectiveFlowVwap || spotPrice >= effectiveSma34) &&
@@ -1155,6 +1169,7 @@ export function evaluateBtoCandidateSetup(input: {
   const hasBearImpulseRejection = Boolean(
     !isOpeningRange &&
     etTotalMinutes >= 630 &&
+    divergence5m !== "BULL" &&
     impChi <= 0.40 &&
     (deltaChi6 <= -0.03 || deltaImpulseChi6 <= -0.06 || deltaFlux6 < 0 || spotPrice <= effectiveFlowVwap || spotPrice <= effectiveSma34) &&
     (deltaFlux6 < 0 || impPe <= -0.40 || spotPrice <= effectiveFlowVwap || spotPrice <= effectiveSma34) &&
@@ -1413,6 +1428,7 @@ export function evaluateBtoCandidateSetup(input: {
     if (
       prevSpotPrice <= zeroGamma &&
       spotPrice > zeroGamma &&
+      divergence5m !== "BEAR" &&
       hasAdequateCallRoomToWall &&
       latest5mCandle &&
       latest5mCandle.close > latest5mCandle.sma34 &&
@@ -1444,6 +1460,7 @@ export function evaluateBtoCandidateSetup(input: {
     } else if (
       (prevSpotPrice >= zeroGamma || isOpeningHour) &&
       spotPrice < zeroGamma &&
+      divergence5m !== "BULL" &&
       hasAdequatePutRoomToWall &&
       latest5mCandle &&
       latest5mCandle.close < latest5mCandle.sma34 &&

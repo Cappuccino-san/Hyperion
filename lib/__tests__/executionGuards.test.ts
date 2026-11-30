@@ -40,6 +40,7 @@ import {
 import { resetPersistenceMemCachesForTests } from "../persistenceStore";
 import { evaluateBtoCandidateSetup } from "../execution/signalScoring";
 import { selectSmallAccountContract } from "../execution/contractRouter";
+import { classifyMarketRegime } from "../alphaScorer";
 import { GaiaSignalFsm, computeCausalEquilibriumDispersion, type GaiaBarData } from "../gaiaSignalFsm";
 import { GET as getSignalsRoute, POST as postSignalsRoute } from "../../app/api/signals/route";
 import { POST as postDiscordRoute } from "../../app/api/discord/route";
@@ -1823,4 +1824,461 @@ test("2026-11-27 Black Friday Wipeout Regression: early-close 0DTE guard, 0.5*AT
   assert.equal(emittedAlerts.length, 1);
   assert.match(emittedAlerts[0].message, /Ask \$0\.53 → Bid \$0\.14/);
   assert.doesNotMatch(emittedAlerts[0].message, /Biid/i);
+});
+
+test("2026-11-30 0/2 Morning Audit Regressions: wall union, 5m BULL div veto, ZG proximity, 0DTE T2/convexity -> 1DTE fallthrough & flux hysteresis", async () => {
+  const sessionDate = "2026-11-30";
+  const spyOpenTs = Math.floor(new Date("2026-11-30T10:05:00-05:00").getTime() / 1000);
+  const store = loadTradeStore(sessionDate);
+
+  // 1. Nearest Opposing Wall Union: SPY putWall=$730 ($1.22 away) must block PUT even if zeroDtePutWall=$727 ($4.22 away)
+  const spyBlockedByAggPw = evaluateBtoCandidateSetup({
+    normalizedTicker: "SPY",
+    spotPrice: 731.22,
+    prevSpotPrice: 731.4,
+    params: {
+      ticker: "SPY",
+      spotPrice: 731.22,
+      callWall: 735,
+      putWall: 730,
+      zeroGamma: 734.42,
+      zeroDteCallWall: 735,
+      zeroDtePutWall: 727,
+      zeroDteZeroGamma: 734.42,
+    },
+    store,
+    latest5mCandle: {
+      open: 731.6,
+      high: 731.7,
+      low: 730.89,
+      close: 731.22,
+      sma34: 731.6,
+      timestamp: spyOpenTs,
+      flowSnapshot: {
+        timestamp: spyOpenTs,
+        spot: 731.22,
+        flowVwap: 731.48,
+        ceilingShareChi: 0.33,
+        pecletNumber: -2.21,
+        netFluxJ: -7.42,
+        upper1s: 732.7,
+        lower1s: 730.26,
+        upper2s: 733.92,
+        lower2s: 729.04,
+        upper1Sigma: 732.7,
+        lower1Sigma: 730.26,
+        upper2Sigma: 733.92,
+        lower2Sigma: 729.04,
+        sigma: 1.22,
+        variance: 1.49,
+        atr5m: 1.2163,
+        cumGammaWeight: 100,
+        totalWeight: 100,
+        signedGammaAcceleration: 0,
+        count: 8,
+        bandSignal: null,
+      },
+    },
+    divergence5m: "NO",
+    divergence30m: "NO",
+    etTotalMinutes: 605,
+    nowTs: spyOpenTs,
+    sessionDate,
+    isPhase2ReclaimWindow: false,
+    sameTickerClosedCount: 0,
+  });
+  assert.equal(
+    spyBlockedByAggPw.candidateBto,
+    null,
+    "Aggregate Put Wall ($730, $1.22 away) must block shorting SPY at $731.22 even when 0DTE Put Wall is $727"
+  );
+
+  // 2. BOUNDARY_FLUX_REVERSAL_LOCK vs FLUX_FLIP_MFE_HARVEST (SPY 10:21 AM)
+  const makeSpyPutPos = (overrides: Partial<OptionTradePosition> = {}): OptionTradePosition => ({
+    id: "SPY-PUT-1130-TEST",
+    ticker: "SPY",
+    contractType: "PUT",
+    contractLabel: "SPY 261130 726P (Today, Nov 30 (0 DTE · Same-Day) · $0.84)",
+    strike: 726,
+    expiration: sessionDate,
+    setupName: "Gaia Advection Breakdown (χ=33%, Pe=-2.21)",
+    status: "OPEN",
+    btoSpotPrice: 731.22,
+    btoOptionMid: 0.83,
+    btoOptionAsk: 0.84,
+    optionBid: 0.82,
+    optionAsk: 0.84,
+    contractsQty: 1,
+    remainingQty: 1,
+    totalOutlay: 84,
+    target1Spot: 728.76,
+    target2Spot: 727.28,
+    stopLossSpot: 732.84,
+    openedAt: "10:05 AM",
+    openedTs: spyOpenTs,
+    lastCandleTs: spyOpenTs,
+    peakFavorableSpotMfePct: 0.2051,
+    peakOptionPnlPct: 14.29,
+    flowVwap: 731.48,
+    entryIv: 0.1542,
+    entryTYears: 0.003605,
+    callWall: 735,
+    putWall: 727,
+    zeroGamma: 734.42,
+    ...overrides,
+  });
+
+  const baseFlowForLock = {
+    timestamp: spyOpenTs + 900,
+    spot: 730.74,
+    flowVwap: 731.48,
+    ceilingShareChi: 0.58,
+    pecletNumber: 0.8,
+    netFluxJ: 1.2,
+    upper1s: 732.7,
+    lower1s: 730.26,
+    upper2s: 733.92,
+    lower2s: 729.04,
+    upper1Sigma: 732.7,
+    lower1Sigma: 730.26,
+    upper2Sigma: 733.92,
+    lower2Sigma: 729.04,
+    sigma: 1.22,
+    variance: 1.49,
+    cumGammaWeight: 100,
+    totalWeight: 100,
+    signedGammaAcceleration: 0,
+    count: 10,
+  };
+
+  // 2a. Closed 5m bar STILL below Flow VWAP ($730.74 < $731.48) with 14.29% peak -> must NOT fire BOUNDARY_FLUX_REVERSAL_LOCK
+  const spyStillBelowVwapAlerts: any[] = [];
+  const spyStillBelowVwapRes = evaluateActivePositionStepA({
+    activePos: makeSpyPutPos(),
+    normalizedTicker: "SPY",
+    positionKey: "SPY",
+    isSpxw: false,
+    spotPrice: 730.74,
+    putWall: 727,
+    callWall: 735,
+    zeroGamma: 734.42,
+    latest5mCandle: {
+      open: 731.06,
+      high: 731.4,
+      low: 730.46,
+      close: 730.74,
+      sma34: 731.5,
+      timestamp: spyOpenTs + 900,
+      flowSnapshot: baseFlowForLock,
+    },
+    divergence5m: "NO",
+    nowTs: spyOpenTs + 960,
+    timeStr: "10:21 AM",
+    etHours: 10,
+    etMinutes: 21,
+    etTotalMinutes: 621,
+    sessionDate,
+    isHistoricalBackfill: true,
+    store: { date: sessionDate, activePositions: {}, closedPositions: [], alerts: [], prevSpotPrices: { SPY: 730.74 } },
+    emittedAlerts: spyStillBelowVwapAlerts,
+  });
+  assert.ok(
+    spyStillBelowVwapRes,
+    "BOUNDARY_FLUX_REVERSAL_LOCK must NOT fire while 5m bar close ($730.74) remains on favorable side of Flow VWAP ($731.48)"
+  );
+
+  // 2b. Lost Flow VWAP ($731.66 > $731.48) but weak dead-zone noise (chi=0.505, Pe=+0.06) -> must NOT fire
+  const spyDeadBandRes = evaluateActivePositionStepA({
+    activePos: makeSpyPutPos(),
+    normalizedTicker: "SPY",
+    positionKey: "SPY",
+    isSpxw: false,
+    spotPrice: 731.66,
+    putWall: 727,
+    callWall: 735,
+    zeroGamma: 734.42,
+    latest5mCandle: {
+      open: 731.06,
+      high: 731.7,
+      low: 730.9,
+      close: 731.66,
+      sma34: 731.5,
+      timestamp: spyOpenTs + 900,
+      flowSnapshot: {
+        ...baseFlowForLock,
+        spot: 731.66,
+        ceilingShareChi: 0.505,
+        pecletNumber: 0.06,
+        netFluxJ: 0.2,
+      },
+    },
+    divergence5m: "NO",
+    nowTs: spyOpenTs + 960,
+    timeStr: "10:21 AM",
+    etHours: 10,
+    etMinutes: 21,
+    etTotalMinutes: 621,
+    sessionDate,
+    isHistoricalBackfill: true,
+    store: { date: sessionDate, activePositions: {}, closedPositions: [], alerts: [], prevSpotPrices: { SPY: 731.66 } },
+    emittedAlerts: [],
+  });
+  assert.ok(
+    spyDeadBandRes,
+    "BOUNDARY_FLUX_REVERSAL_LOCK must ignore neutral dead-band flux flicker (chi=50.5%, Pe=+0.06)"
+  );
+
+  // 2c. FLUX_FLIP_MFE_HARVEST (>= +50% option MFE) stays unaffected even when onFavorableSideOfVwap === true after >= 15m
+  const harvestStore = { date: sessionDate, activePositions: {}, closedPositions: [], alerts: [], prevSpotPrices: { SPY: 730.74 } };
+  const harvestRes = evaluateActivePositionStepA({
+    activePos: makeSpyPutPos({ peakOptionPnlPct: 55 }),
+    normalizedTicker: "SPY",
+    positionKey: "SPY",
+    isSpxw: false,
+    spotPrice: 730.74,
+    putWall: 727,
+    callWall: 735,
+    zeroGamma: 734.42,
+    latest5mCandle: {
+      open: 731.06,
+      high: 731.4,
+      low: 730.46,
+      close: 730.74,
+      sma34: 731.5,
+      timestamp: spyOpenTs + 900,
+      flowSnapshot: baseFlowForLock,
+    },
+    divergence5m: "NO",
+    nowTs: spyOpenTs + 960,
+    timeStr: "10:21 AM",
+    etHours: 10,
+    etMinutes: 21,
+    etTotalMinutes: 621,
+    sessionDate,
+    isHistoricalBackfill: true,
+    store: harvestStore as any,
+    emittedAlerts: [],
+  });
+  assert.equal(harvestRes, null, "FLUX_FLIP_MFE_HARVEST (>= +50% MFE) must still fire on confirmed flux flip");
+  assert.equal((harvestStore.closedPositions[0] as any)?.exitReason, "FLUX_FLIP_MFE_HARVEST");
+
+  // 3. QQQ 10:31 AM: 5m BULL div veto, Pe=-1.13 rejection, 30m non-veto, and classifyMarketRegime ZG proximity
+  const qqqEntryTs = Math.floor(new Date("2026-11-30T10:31:00-05:00").getTime() / 1000);
+  const qqqBaseCandle = {
+    open: 655.34,
+    high: 655.5,
+    low: 653.39,
+    close: 654.57,
+    sma34: 655.6,
+    timestamp: qqqEntryTs,
+    flowSnapshot: {
+      timestamp: qqqEntryTs,
+      spot: 654.77,
+      flowVwap: 655.42,
+      ceilingShareChi: 0.35,
+      pecletNumber: -1.6,
+      netFluxJ: -10.0,
+      upper1s: 657.2,
+      lower1s: 653.6,
+      upper2s: 659.0,
+      lower2s: 651.8,
+      upper1Sigma: 657.2,
+      lower1Sigma: 653.6,
+      upper2Sigma: 659.0,
+      lower2Sigma: 651.8,
+      sigma: 1.8,
+      variance: 3.24,
+      atr5m: 1.506,
+      cumGammaWeight: 100,
+      totalWeight: 100,
+      signedGammaAcceleration: 0,
+      count: 10,
+      bandSignal: null,
+      candleHigh: 655.5,
+      candleLow: 653.39,
+    },
+  };
+
+  const qqqBlockedBy5mBullDiv = evaluateBtoCandidateSetup({
+    normalizedTicker: "QQQ",
+    spotPrice: 654.77,
+    prevSpotPrice: 654.57,
+    params: { ticker: "QQQ", spotPrice: 654.77, callWall: 660, putWall: 650.29, zeroGamma: 658.34 },
+    store,
+    latest5mCandle: qqqBaseCandle,
+    divergence5m: "BULL",
+    divergence30m: "NO",
+    etTotalMinutes: 631,
+    nowTs: qqqEntryTs,
+    sessionDate,
+    isPhase2ReclaimWindow: false,
+    sameTickerClosedCount: 0,
+  });
+  assert.equal(
+    qqqBlockedBy5mBullDiv.candidateBto,
+    null,
+    "Gaia Advection Breakdown must reject PUT when 5m:BULL divergence is active"
+  );
+
+  const qqqAllowedWith30mBullOnly = evaluateBtoCandidateSetup({
+    normalizedTicker: "QQQ",
+    spotPrice: 654.77,
+    prevSpotPrice: 654.57,
+    params: { ticker: "QQQ", spotPrice: 654.77, callWall: 660, putWall: 650.29, zeroGamma: 658.34 },
+    store,
+    latest5mCandle: qqqBaseCandle,
+    divergence5m: "NO",
+    divergence30m: "BULL",
+    etTotalMinutes: 631,
+    nowTs: qqqEntryTs,
+    sessionDate,
+    isPhase2ReclaimWindow: false,
+    sameTickerClosedCount: 0,
+  });
+  assert.ok(
+    qqqAllowedWith30mBullOnly.candidateBto,
+    "Persistent multi-session 30m:BULL divergence must NOT hard-veto when 5m divergence is NO and Pe <= -1.25"
+  );
+
+  const qqqBlockedByWeakPe = evaluateBtoCandidateSetup({
+    normalizedTicker: "QQQ",
+    spotPrice: 654.77,
+    prevSpotPrice: 654.57,
+    params: { ticker: "QQQ", spotPrice: 654.77, callWall: 660, putWall: 650.29, zeroGamma: 658.34 },
+    store,
+    latest5mCandle: {
+      ...qqqBaseCandle,
+      flowSnapshot: { ...qqqBaseCandle.flowSnapshot, ceilingShareChi: 0.41, pecletNumber: -1.13 },
+    },
+    divergence5m: "NO",
+    divergence30m: "NO",
+    etTotalMinutes: 631,
+    nowTs: qqqEntryTs,
+    sessionDate,
+    isPhase2ReclaimWindow: false,
+    sameTickerClosedCount: 0,
+  });
+  assert.equal(
+    qqqBlockedByWeakPe.candidateBto,
+    null,
+    "Gaia Advection Breakdown must reject weak Pe=-1.13 / chi=41% chop"
+  );
+
+  const qqqRegimeChop = classifyMarketRegime({
+    spotPrice: 654.77,
+    callWall: 660,
+    putWall: 650.29,
+    zeroGamma: 658.34,
+    flowVwap: 655.42,
+    candleHigh: 655.5,
+    candleLow: 653.39,
+    flowSnapshot: {
+      ...qqqBaseCandle.flowSnapshot,
+      ceilingShareChi: 0.41,
+      pecletNumber: -1.13,
+      impulsePeclet: -1.13,
+      deltaChi6Bar: -0.05,
+    },
+    directionHint: "PUT",
+  });
+  assert.equal(qqqRegimeChop.regime, "LOW_EDGE_CHOP");
+  assert.equal(qqqRegimeChop.shouldStandAside, true);
+
+  const qqqTrueZgCross = classifyMarketRegime({
+    spotPrice: 657.8,
+    callWall: 660,
+    putWall: 650.29,
+    zeroGamma: 658.34,
+    flowVwap: 658.1,
+    candleHigh: 658.5,
+    candleLow: 657.7,
+    flowSnapshot: {
+      ...qqqBaseCandle.flowSnapshot,
+      spot: 657.8,
+      ceilingShareChi: 0.36,
+      pecletNumber: -1.5,
+      impulsePeclet: -1.5,
+      deltaChi6Bar: -0.08,
+    },
+    directionHint: "PUT",
+  });
+  assert.equal(qqqTrueZgCross.regime, "ZERO_GAMMA_FLIP");
+
+  // 4. QQQ 649P (0DTE beyond T2 $650.66 & PW $650.29) rejected alone, and falls through cleanly to 1DTE 650P
+  const qqq1031Et = new Date("2026-11-30T10:31:00-05:00");
+  const qqq0DteLotto = {
+    symbol: "QQQ261130P00649000",
+    strike: 649,
+    expiration: "2026-11-30",
+    optionType: "P" as const,
+    bid: 0.92,
+    ask: 0.94,
+    last: 0.93,
+    volume: 14000,
+    openInterest: 9500,
+    iv: 0.21,
+    delta: -0.22,
+    gamma: 0.04,
+    vega: 0.05,
+    percentChange: 0,
+  };
+  const qqq1DteClean = {
+    symbol: "QQQ261201P00650000",
+    strike: 650,
+    expiration: "2026-12-01",
+    optionType: "P" as const,
+    bid: 0.89,
+    ask: 0.92,
+    last: 0.90,
+    volume: 11000,
+    openInterest: 8500,
+    iv: 0.20,
+    delta: -0.25,
+    gamma: 0.038,
+    vega: 0.08,
+    percentChange: 0,
+  };
+
+  const qqq0DteOnlyRejected = await selectSmallAccountContract({
+    ticker: "QQQ",
+    contractType: "PUT",
+    spotPrice: 654.77,
+    target1Spot: 652.63,
+    target2Spot: 650.66,
+    stopLossSpot: 656.18,
+    contracts: [qqq0DteLotto],
+    nowEt: qqq1031Et,
+    zeroDteCallWall: 660,
+    zeroDtePutWall: 650.29,
+    regime: "NEG_GAMMA_TREND",
+    absImpulsePeclet: 1.8,
+    atr5m: 1.506,
+  });
+  assert.equal(
+    qqq0DteOnlyRejected,
+    null,
+    "0DTE QQQ 649P beyond Target 2 ($650.66) and Put Wall ($650.29) must be rejected"
+  );
+
+  const qqqFallbackTo1Dte = await selectSmallAccountContract({
+    ticker: "QQQ",
+    contractType: "PUT",
+    spotPrice: 654.77,
+    target1Spot: 652.63,
+    target2Spot: 650.66,
+    stopLossSpot: 656.18,
+    contracts: [qqq0DteLotto, qqq1DteClean],
+    nowEt: qqq1031Et,
+    zeroDteCallWall: 660,
+    zeroDtePutWall: 650.29,
+    regime: "NEG_GAMMA_TREND",
+    absImpulsePeclet: 1.8,
+    atr5m: 1.506,
+  });
+  assert.equal(
+    qqqFallbackTo1Dte?.expiration,
+    "2026-12-01",
+    "Rejecting far-OTM 0DTE 649P must cleanly fall through to qualifying 1DTE 650P"
+  );
+  assert.equal(qqqFallbackTo1Dte?.strike, 650);
 });
