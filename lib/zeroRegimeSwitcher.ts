@@ -153,26 +153,6 @@ export function evaluateZeroRegimeSwitcher(
     };
   }
 
-  // Toll-Booth Horizon & Chop Gate:
-  // Coarse strike-grid underlyings (>= 0.28% per strike) after the initial 09:35-10:10 ET opening drive
-  // suffer steep OTM strike-step + 0DTE theta decay unless impulse conviction is extreme (>= 0.72 & |Pe| >= 8.0).
-  if (isCoarseStrikeGrid && input.etMins >= 615 && (impulseConviction < 0.72 || absPeclet < 8.0)) {
-    const vetoReason = `Zero Toll Gate: coarse strike grid (${strikeStepPct.toFixed(2)}%) + post-10:15 theta toll exceeds impulse edge (χ_imp=${Math.round(impChi * 100)}%, |Pe|=${absPeclet.toFixed(2)})`;
-    return {
-      mode: "SIT_OUT",
-      modeReason: vetoReason,
-      preferredDte: "NONE",
-      tollShieldActive: true,
-      tollGateCleared: false,
-      strikeStepPct,
-      followStats,
-      fadeStats,
-      dte0Stats,
-      dte1Stats,
-      standAsideVetoReason: vetoReason,
-    };
-  }
-
   // Rolling [D-10, D-1] Toll Gate: if >= 3 prior trades exist with negative total expectancy AND weak current advection (< 2.0) after 10:15 ET
   const totalPriorTrades = followStats.trades + fadeStats.trades;
   const combinedAvgR =

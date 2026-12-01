@@ -305,7 +305,7 @@ test("Pillar 2.2 & 2.3: Causal Zero Regime Switcher switches FOLLOW / FADE / SIT
   assert.equal(spyDecision.fadeStats.trades, 2, "Future session must be causally excluded");
   assert.equal(spyDecision.mode, "FADE", "Strong rolling [D-10,D-1] Fade edge must select FADE mode");
 
-  // Coarse strike-grid ETF (IWM $265, $1 step = 0.38%) post-10:15 ET with weak impulse -> SIT_OUT
+  // Coarse strike-grid ETF (IWM $265, $1 step = 0.38%) post-10:15 ET delegates to 1-2DTE Decay Shield (no permanent SIT_OUT lockout)
   const iwmChop = evaluateZeroRegimeSwitcher({
     sessionDate: "2026-11-24",
     ticker: "IWM",
@@ -344,8 +344,9 @@ test("Pillar 2.2 & 2.3: Causal Zero Regime Switcher switches FOLLOW / FADE / SIT
     baseRegime: "NEG_GAMMA_TREND",
     basePreferredDte: "0DTE",
   });
-  assert.equal(iwmChop.mode, "SIT_OUT");
-  assert.ok(iwmChop.standAsideVetoReason?.includes("Zero Toll Gate"));
+  assert.equal(iwmChop.mode, "FOLLOW");
+  assert.equal(iwmChop.preferredDte, "1-2DTE");
+  assert.equal(iwmChop.tollShieldActive, true);
 });
 
 test("Pillar 2.4: Zero Shadow Ledger prices Ask-in / Bid-out and remains 100% isolated from live trade ledger", () => {

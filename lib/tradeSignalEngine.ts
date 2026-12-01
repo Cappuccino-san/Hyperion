@@ -1273,23 +1273,33 @@ export async function evaluateTradeSignals(
           prevBarLow: posPrevLow,
           prevBarHigh: posPrevHigh,
           lastCandleTs: latest5mCandle?.timestamp,
-          atr5m: Number(setupEval.entryAtr5m.toFixed(4)),
-          lastPrevClose: latest5mCandle?.close,
+          atr5m: Number((isSpxw ? setupEval.entryAtr5m / 10 : setupEval.entryAtr5m).toFixed(4)),
+          lastPrevClose:
+            typeof latest5mCandle?.close === "number"
+              ? isSpxw
+                ? Number((latest5mCandle.close / 10).toFixed(2))
+                : latest5mCandle.close
+              : undefined,
           altContractNote: optimalContract.altContractNote,
           entryIv: optimalContract.entryIv,
           entryTYears: optimalContract.entryTYears,
           calibratedWinRate: alphaScore.calibratedWinRate,
           calibratedExpectancyR: alphaScore.calibratedExpectancyR,
           dataConvictionScore: alphaScore.dataConvictionScore,
-          flowVwap: flowSnap?.flowVwap,
+          flowVwap:
+            typeof flowSnap?.flowVwap === "number"
+              ? isSpxw
+                ? Number((flowSnap.flowVwap / 10).toFixed(2))
+                : flowSnap.flowVwap
+              : undefined,
           ceilingShareChi: flowSnap?.ceilingShareChi,
           pecletNumber: flowSnap?.pecletNumber,
           entryRegime: regimeClassification.regime,
           divergence5m: divergence5m ?? "NO",
           divergence30m: divergence30m ?? "NO",
-          callWall: setupEval.tacticalCw,
-          putWall: setupEval.tacticalPw,
-          zeroGamma: setupEval.effectiveZeroGamma,
+          callWall: isSpxw ? Number((setupEval.tacticalCw / 10).toFixed(2)) : setupEval.tacticalCw,
+          putWall: isSpxw ? Number((setupEval.tacticalPw / 10).toFixed(2)) : setupEval.tacticalPw,
+          zeroGamma: isSpxw ? Number((setupEval.effectiveZeroGamma / 10).toFixed(2)) : setupEval.effectiveZeroGamma,
           originBackfill: Boolean(params.isHistoricalBackfill),
         };
 

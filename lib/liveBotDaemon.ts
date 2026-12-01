@@ -30,6 +30,10 @@ import { getSessionBoundsEt } from "@/lib/gaiaSessionGuards";
 import { evaluateZeroFlowFilter } from "@/lib/zeroFlowFilter";
 import { evaluateZeroShadowTick } from "@/lib/zeroShadowLedger";
 import {
+  recordDealerFlowTapeSnapshot,
+  triggerDealerFlowTapeSweep,
+} from "@/lib/dealerFlowRecorder";
+import {
   acquireCrossProcessExecutionLease,
   getExecutionRole,
   releaseCrossProcessExecutionLease,
@@ -677,11 +681,21 @@ export async function runLiveBotTick(): Promise<void> {
                     entryLagMins: zEval.turnLagMins,
                     contracts: shContracts,
                   });
+                  try {
+                    recordDealerFlowTapeSnapshot({
+                      ticker: shSym,
+                      spotPrice: shSpot,
+                      contracts: shContracts,
+                    });
+                  } catch {
+                    // Strictly non-fatal tape capture
+                  }
                 }
               } catch {
                 // Non-fatal shadow sweep
               }
             }
+            void triggerDealerFlowTapeSweep().catch(() => {});
           }
         }
         return;
@@ -695,6 +709,7 @@ export async function runLiveBotTick(): Promise<void> {
 
       const nowClock = getEtClockNow();
       if (nowClock.etMins > todayBounds.entryCutoffMins) {
+        void triggerDealerFlowTapeSweep().catch(() => {});
         if (hasWebhook) {
           await flushPendingDiscordAlerts({ webhookUrl, signal: controller.signal }).catch(() => 0);
         }
@@ -818,6 +833,19 @@ export async function runLiveBotTick(): Promise<void> {
             },
           });
           if (reanchored.candle) enrichedCandle = reanchored.candle;
+        }
+
+        if (resolvedSpot > 0 && contracts.length > 0) {
+          try {
+            recordDealerFlowTapeSnapshot({
+              ticker,
+              spotPrice: resolvedSpot,
+              contracts,
+              previousClose: currentStore.prevSpotPrices?.[ticker] || resolvedSpot,
+            });
+          } catch {
+            // Strictly non-fatal tape capture
+          }
         }
 
         const existingPolicy = readSupervisorPolicySync(todayStr, ticker);
@@ -964,6 +992,9 @@ export async function runLiveBotTick(): Promise<void> {
           break;
         }
       }
+
+      // Non-blocking background dealer-flow tape sweep (SPY, QQQ, IWM; deduped 60s; zero execution latency impact)
+      void triggerDealerFlowTapeSweep().catch(() => {});
 
       if (hasWebhook) {
         await flushPendingDiscordAlerts({ webhookUrl, signal: controller.signal }).catch(() => 0);

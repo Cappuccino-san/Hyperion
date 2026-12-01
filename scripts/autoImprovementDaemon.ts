@@ -138,7 +138,8 @@ function auditAndPruneCache() {
 
   let prunedCount = 0;
   for (const f of files) {
-    if (f.includes(".json.tmp.")) continue;
+    // Strictly preserve durable append-only dealer-flow tape directory
+    if (f === "dealer-flow-tape" || f.includes(".json.tmp.")) continue;
     const fullPath = path.join(cacheDir, f);
     let stat: fs.Stats;
     try {
@@ -146,6 +147,7 @@ function auditAndPruneCache() {
     } catch {
       continue;
     }
+    if (stat.isDirectory()) continue;
     const ageMs = nowMs - stat.mtimeMs;
 
     // Prune active-trades (>7 days) or intraday JSON (>3 days)

@@ -286,6 +286,8 @@ function reapStaleFiles(cacheDir: string, prefix: string, keepDays: number): voi
     }
     const staleTmpCutoffMs = Date.now() - 5 * 60_000;
     for (const f of files) {
+      // Never prune durable append-only dealer-flow tape archives
+      if (f === "dealer-flow-tape") continue;
       if (f.startsWith(prefix) && f.includes(".json.tmp.")) {
         try {
           const full = path.join(cacheDir, f);

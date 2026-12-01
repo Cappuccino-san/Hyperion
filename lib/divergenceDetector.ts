@@ -247,10 +247,15 @@ export function computeLocalMtfDivergence(
   const sig5m = detectGlobalPivotSignals(enriched5m);
   const divergence5m = evaluateTfStatusAtTimestamp(enriched5m, sig5m, evalTs);
 
-  const bars30m = aggregateBarsTo30m(causal5m);
+  // Exclude the incomplete forming 30m bucket so live matches completed-bar replay
+  const completed30mCutoffTs = Math.floor(evalTs / 1800) * 1800 - 1800;
+  const bars30m = aggregateBarsTo30m(causal5m).filter((b) => b.ts <= completed30mCutoffTs);
   const enriched30m = enrichBarsWithRsiAndMacd(bars30m);
   const sig30m = detectGlobalPivotSignals(enriched30m);
-  const divergence30m = evaluateTfStatusAtTimestamp(enriched30m, sig30m, evalTs);
+  const divergence30m =
+    bars30m.length >= 8
+      ? evaluateTfStatusAtTimestamp(enriched30m, sig30m, completed30mCutoffTs)
+      : "NO";
 
   return { divergence5m, divergence30m };
 }

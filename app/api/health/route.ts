@@ -5,6 +5,7 @@ import { getActiveDurableBackendKind } from "@/lib/persistenceStore";
 import { isMarketOpen } from "@/lib/marketDataService";
 import { resolveExecutionMode } from "@/lib/brokerExecution";
 import { resolveOptionsQuoteProvider, resolveTradierAccessToken } from "@/lib/optionsExposure";
+import { getDealerFlowTapeStats } from "@/lib/dealerFlowRecorder";
 
 export const dynamic = "force-dynamic";
 
@@ -25,6 +26,7 @@ export async function GET() {
     ephemeralStorageWarning,
     leaseLeaderActive: isExecutionLeader(),
     liveBot: getLiveBotStatus(),
+    dealerFlowTape: getDealerFlowTapeStats(),
     timestamp: new Date().toISOString(),
   });
 }

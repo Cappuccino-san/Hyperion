@@ -1351,7 +1351,7 @@ export function evaluateBtoCandidateSetup(input: {
             latest5mCandle.close >= putBounceRef * 1.0008)
       ));
 
-  if (isTestingPutBounce && isBullConfirmation && hasAdequateCallRoomToWall) {
+  if (!candidateBto && isTestingPutBounce && isBullConfirmation && hasAdequateCallRoomToWall) {
     const target2 =
       filteredKing && filteredKing > spotPrice + entryMetrics.minWallRoom && (filteredKing - spotPrice) / spotPrice <= 0.015
         ? filteredKing
