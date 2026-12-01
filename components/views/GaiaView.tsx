@@ -2070,6 +2070,7 @@ export function GaiaView() {
       label: string;
       textColor: string;
       priority: number;
+      isSigma?: boolean;
     }
 
     const dayPlus1 = dataset.priorClose + dataset.sigma1Move;
@@ -2147,11 +2148,11 @@ export function GaiaView() {
     }
 
     // 5. Expected Move Bounds (+1σ / -1σ / +2σ / -2σ / PDH / PDL)
-    const mutedRefLevels: Array<{ price: number; tag: string }> = [
-      { price: dayPlus1, tag: `+1σ ${dayPlus1.toFixed(1)}` },
-      { price: dayMinus1, tag: `-1σ ${dayMinus1.toFixed(1)}` },
-      { price: dayPlus2, tag: `+2σ ${dayPlus2.toFixed(1)}` },
-      { price: dayMinus2, tag: `-2σ ${dayMinus2.toFixed(1)}` },
+    const mutedRefLevels: Array<{ price: number; tag: string; isSigma?: boolean }> = [
+      { price: dayPlus1, tag: `+1σ ${dayPlus1.toFixed(1)}`, isSigma: true },
+      { price: dayMinus1, tag: `-1σ ${dayMinus1.toFixed(1)}`, isSigma: true },
+      { price: dayPlus2, tag: `+2σ ${dayPlus2.toFixed(1)}`, isSigma: true },
+      { price: dayMinus2, tag: `-2σ ${dayMinus2.toFixed(1)}`, isSigma: true },
       { price: pdhPrice, tag: `PDH ${pdhPrice.toFixed(1)}` },
       { price: pdlPrice, tag: `PDL ${pdlPrice.toFixed(1)}` },
     ];
@@ -2165,25 +2166,71 @@ export function GaiaView() {
           label: ref.tag,
           textColor: "rgba(148, 163, 184, 0.78)",
           priority: 40,
+          isSigma: ref.isSigma,
         });
       }
     }
 
-    // Group co-located strikes (e.g., KING == CALL WALL) and de-collide micro-labels
+    const MIN_LABEL_SEP_PX = 15;
+    const naturalLabelCenterY = (lineY: number) =>
+      lineY - 7 < padTop + 8 ? lineY + 7 : lineY - 7;
+
+    // Group co-located strikes (e.g., KING == CALL WALL) and merge colliding ±1σ/±2σ tags onto higher-priority lines
     structuralSpecs.sort((a, b) => b.priority - a.priority);
-    const mergedLines: Array<StructuralLineSpec & { y: number }> = [];
+    type MergedStructuralLine = StructuralLineSpec & {
+      y: number;
+      suppressLabel?: boolean;
+    };
+    const mergedLines: MergedStructuralLine[] = [];
     for (const spec of structuralSpecs) {
       const y = Math.round(priceToY(spec.price)) + 0.5;
       if (y < padTop + 2 || y > height - padBottom - 2) continue;
-      const samePrice = mergedLines.find((m) => Math.abs(m.price - spec.price) < 0.05);
+      const samePrice = mergedLines.find(
+        (m) => !m.suppressLabel && Math.abs(m.price - spec.price) < 0.05
+      );
       if (samePrice) {
         if (
           spec.priority >= 80 &&
           !samePrice.label.includes(spec.label.split(" ")[0])
         ) {
           samePrice.label = `${samePrice.label} · ${spec.label.replace(/\s+\d+(\.\d+)?$/, "")}`;
+        } else if (spec.isSigma && !samePrice.label.includes(spec.label)) {
+          samePrice.label = `${samePrice.label} · ${spec.label}`;
         }
         continue;
+      }
+
+      if (spec.isSigma) {
+        const specCenterY = naturalLabelCenterY(y);
+        let bestWinner: MergedStructuralLine | null = null;
+        let bestDist = Infinity;
+        for (const m of mergedLines) {
+          if (m.suppressLabel || m.priority <= spec.priority) continue;
+          const minDist = Math.min(
+            Math.abs(m.y - y),
+            Math.abs(naturalLabelCenterY(m.y) - specCenterY)
+          );
+          if (
+            minDist < MIN_LABEL_SEP_PX &&
+            (minDist < bestDist ||
+              (minDist === bestDist &&
+                bestWinner !== null &&
+                m.priority > bestWinner.priority))
+          ) {
+            bestDist = minDist;
+            bestWinner = m;
+          }
+        }
+        if (bestWinner) {
+          if (!bestWinner.label.includes(spec.label)) {
+            bestWinner.label = `${bestWinner.label} · ${spec.label}`;
+          }
+          // Keep the underlying sigma line visible when on a distinct pixel row
+          if (bestWinner.y !== y) {
+            mergedLines.push({ ...spec, y, suppressLabel: true });
+          }
+          continue;
+        }
       }
       mergedLines.push({ ...spec, y });
     }
@@ -2197,7 +2244,6 @@ export function GaiaView() {
     const spotBadgeBy = Math.max(padTop + 1, Math.min(height - padBottom - badgeH - 1, ySpot - badgeH / 2));
     const spotCenterY = spotBadgeBy + badgeH / 2;
     const spotHalfH = badgeH / 2;
-    const MIN_LABEL_SEP_PX = 15;
 
     const hasYCollision = (
       occupied: Array<{ centerY: number; halfH: number }>,
@@ -2220,8 +2266,9 @@ export function GaiaView() {
       ySpot >= padTop && ySpot <= height - padBottom
         ? [{ centerY: spotCenterY, halfH: spotHalfH }]
         : [];
-    // Draw all horizontal lines first, then place labels in strict top-to-bottom price order
-    for (const ln of mergedLines) {
+    // Draw all horizontal lines first (lowest priority first so higher-priority levels stay crisp on top)
+    for (let i = mergedLines.length - 1; i >= 0; i--) {
+      const ln = mergedLines[i];
       ctx.strokeStyle = ln.stroke;
       ctx.lineWidth = ln.lineWidth;
       ctx.setLineDash(ln.dash);
@@ -2231,11 +2278,14 @@ export function GaiaView() {
       ctx.stroke();
     }
 
-    const sortedByPriceDesc = [...mergedLines].sort((a, b) => b.price - a.price);
+    const sortedByPriceDesc = mergedLines
+      .filter((ln) => !ln.suppressLabel)
+      .sort((a, b) => b.price - a.price);
+    const placedLabels: Array<{ ln: MergedStructuralLine; centerY: number }> = [];
     let prevLabelCenterY = -Infinity;
     for (const ln of sortedByPriceDesc) {
       // Natural placement: 7px above the line, flipping 7px below only if too close to top edge
-      let targetCenterY = ln.y - 7 < padTop + 8 ? ln.y + 7 : ln.y - 7;
+      let targetCenterY = naturalLabelCenterY(ln.y);
       // Avoid Live Spot Pill box while keeping monotonic top-to-bottom order
       if (
         ySpot >= padTop &&
@@ -2254,9 +2304,24 @@ export function GaiaView() {
           targetCenterY = belowSpot;
         }
       }
-      if (targetCenterY > height - padBottom - 16) continue;
+      if (targetCenterY > height - padBottom - 16) {
+        if (ln.isSigma) {
+          // Fallback: merge onto the nearest lower higher-priority placed label instead of silently dropping
+          const fallback = [...placedLabels]
+            .reverse()
+            .find((p) => p.ln.priority > ln.priority);
+          if (fallback && !fallback.ln.label.includes(ln.label)) {
+            fallback.ln.label = `${fallback.ln.label} · ${ln.label}`;
+          }
+        }
+        continue;
+      }
       occupiedLevelBoxes.push({ centerY: targetCenterY, halfH: 5 });
+      placedLabels.push({ ln, centerY: targetCenterY });
+      prevLabelCenterY = targetCenterY;
+    }
 
+    for (const { ln, centerY: targetCenterY } of placedLabels) {
       const deltaFromLine = targetCenterY - ln.y;
       if (Math.abs(deltaFromLine) > 10) {
         ctx.save();
@@ -2272,7 +2337,6 @@ export function GaiaView() {
       ctx.textBaseline = "middle";
       ctx.fillStyle = ln.textColor;
       ctx.fillText(ln.label, dividerX - 6, targetCenterY);
-      prevLabelCenterY = targetCenterY;
     }
     ctx.restore();
     ctx.setLineDash([]);
