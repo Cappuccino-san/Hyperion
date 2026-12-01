@@ -2156,14 +2156,14 @@ async function runTestSuite() {
     const iwmTriggerRes = await evaluateTradeSignals({
       ticker: "IWM", spotPrice: 220.0, prevSpotPrice: 219.6, callWall: 221.15, putWall: 219.10, zeroGamma: 220.60,
       priorClose: 219.5, premarketFlowVwap: 219.75, divergence5m: "BULL", nowEt: mtEvalTime, isHistoricalBackfill: true,
-      contracts: [{ symbol: "IWM_220_5C", strike: 220.5, expiration: mtExpLive, optionType: "C", bid: 0.65, ask: 0.68, last: 0.67, volume: 12000, openInterest: 9000, iv: 0.24, delta: 0.38, gamma: 0.10, vega: 0.04, percentChange: 0 }],
+      contracts: [{ symbol: "IWM_220_5C", strike: 220.5, expiration: mtExpLive, optionType: "C", bid: 0.48, ask: 0.50, last: 0.49, volume: 12000, openInterest: 9000, iv: 0.24, delta: 0.38, gamma: 0.10, vega: 0.04, theta: -0.20, percentChange: 0 }],
       latest5mCandle: { open: 219.65, high: 220.08, low: 219.12, prevLow: 219.12, close: 220.0, sma34: 219.80, timestamp: mtEvalTs, flowSnapshot: { ...makeMtFlow(220.0, 219.75, 0.55, 0.62, 0.68, 1.3, 0.16, 0.16), atr5m: 0.45 } },
     });
     assert(iwmTriggerRes.activePosition?.ticker === "IWM" && iwmTriggerRes.activePosition?.strike === 220.5, `13A: IWM ($220) triggers valid BTO CALL with $1.15 wall room (got ${iwmTriggerRes.activePosition?.strike ?? "none"})`);
 
     // 13B.1: NVDA ($140, 48% IV) with $0.95 room to Call Wall & $0.35 candle body triggers BTO CALL
     const nvdaChainLive: NormalizedOptionContract[] = [
-      { symbol: "NVDA_140_5C", strike: 140.5, expiration: mtExpLive, optionType: "C", bid: 0.72, ask: 0.75, last: 0.74, volume: 18500, openInterest: 14200, iv: 0.48, delta: 0.41, gamma: 0.14, vega: 0.04, percentChange: 0 },
+      { symbol: "NVDA_140_5C", strike: 140.5, expiration: mtExpLive, optionType: "C", bid: 0.46, ask: 0.48, last: 0.47, volume: 18500, openInterest: 14200, iv: 0.48, delta: 0.41, gamma: 0.14, vega: 0.04, theta: -0.25, percentChange: 0 },
     ];
     saveTradeStore({ date: mtDate, activePositions: {}, closedPositions: [], alerts: [], prevSpotPrices: { NVDA: 139.6 } });
     const nvdaTriggerRes = await evaluateTradeSignals({
@@ -2272,7 +2272,7 @@ async function runTestSuite() {
     const iwmBlockedByNvda = await evaluateTradeSignals({
       ticker: "IWM", spotPrice: 220.0, prevSpotPrice: 219.6, callWall: 221.15, putWall: 219.10, zeroGamma: 220.60,
       priorClose: 219.5, premarketFlowVwap: 219.75, divergence5m: "BULL", nowEt: mtEvalTime, isHistoricalBackfill: true,
-      contracts: [{ symbol: "IWM_220_5C", strike: 220.5, expiration: mtExpLive, optionType: "C", bid: 0.65, ask: 0.68, last: 0.67, volume: 12000, openInterest: 9000, iv: 0.24, delta: 0.38, gamma: 0.10, vega: 0.04, percentChange: 0 }],
+      contracts: [{ symbol: "IWM_220_5C", strike: 220.5, expiration: mtExpLive, optionType: "C", bid: 0.48, ask: 0.50, last: 0.49, volume: 12000, openInterest: 9000, iv: 0.24, delta: 0.38, gamma: 0.10, vega: 0.04, theta: -0.20, percentChange: 0 }],
       latest5mCandle: { open: 219.65, high: 220.08, low: 219.12, prevLow: 219.12, close: 220.0, sma34: 219.80, timestamp: mtEvalTs, flowSnapshot: { ...makeMtFlow(220.0, 219.75, 0.55, 0.62, 0.68, 1.3, 0.16, 0.16), atr5m: 0.45 } },
     });
     assert(nvdaAfterSpyClose.activePosition?.ticker === "NVDA" && iwmBlockedByNvda.activePosition === null && Object.keys(loadTradeStore(mtDate).activePositions).length === 1, "14C: Closing SPY unlocks NVDA; active NVDA blocks IWM");
@@ -2356,10 +2356,10 @@ async function runTestSuite() {
   assert(hardStopEval.triggered && hardStopEval.reason === "OPTION_HARD_STOP_45", "15.2: -45% hard option stop triggers at entry * 0.55");
 
   const earlyStallHold = evaluateOptionRiskStop({ entryPrice: 0.80, currentPrice: 0.60, peakPnlPct: 12, heldMinutes: 20 });
-  assert(!earlyStallHold.triggered && !earlyStallHold.stallTightened, "15.3a: 20m / -25% no longer triggers premature stall tightener (75m / -38% threshold)");
+  assert(!earlyStallHold.triggered && !earlyStallHold.stallTightened, "15.3a: 20m / -25% (< 25m) does not trigger premature failed-impulse exit");
 
-  const stallStopEval = evaluateOptionRiskStop({ entryPrice: 0.80, currentPrice: 0.49, peakPnlPct: 12, heldMinutes: 75 });
-  assert(stallStopEval.triggered && stallStopEval.stallTightened && stallStopEval.activeStopLossPct === 38 && stallStopEval.reason === "OPTION_STALL_STOP_25", "15.3b: 75-minute -38% theta-stall tightener triggers when peak < +20%");
+  const stallStopEval = evaluateOptionRiskStop({ entryPrice: 0.80, currentPrice: 0.68, peakPnlPct: 12, heldMinutes: 25 });
+  assert(stallStopEval.triggered && stallStopEval.stallTightened && stallStopEval.activeStopLossPct === 15 && stallStopEval.reason === "OPTION_STALL_STOP_25", "15.3b: 25-minute -15% failed-impulse exit triggers when peak < +20%");
 
   const storeBackup15 = loadTradeStore();
   try {

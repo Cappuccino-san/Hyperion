@@ -29,6 +29,64 @@ import {
   solveImpliedVol,
 } from "@/lib/execution/optionPricing";
 
+export const MIN_TOLL_CLEARANCE_RATIO_15M = 0.30;
+export const LOW_DELTA_FRAGILITY_THRESHOLD = 0.22;
+export const MAX_LOW_DELTA_TOLL_RATIO_15M = 0.48;
+
+/**
+ * 1.25x ATR15m Option Toll-Clearance & Scoped Low-Delta Glass-Jaw Guard:
+ * - Rejects contracts where a winning +1.25x ATR5m spot impulse cannot clear spread + 15m theta by >= 30% of Ask.
+ * - Rejects far-OTM glass-jaw contracts (`|delta| < 0.22 && tollRatio15 > 0.48`) where routine noise trips the -45% stop.
+ */
+export function evaluateContractTollClearance(params: {
+  absDelta: number;
+  atr5m: number;
+  bid: number;
+  ask: number;
+  dailyTheta?: number;
+  thetaWindowMins?: number;
+}): {
+  allowed: boolean;
+  tollRatio15: number;
+  rejectionReason: "TOLL_CLEARANCE_BELOW_MIN" | "LOW_DELTA_GLASS_JAW" | null;
+} {
+  const { absDelta, atr5m, bid, ask, dailyTheta, thetaWindowMins = 15 } = params;
+  if (!Number.isFinite(atr5m) || atr5m <= 0 || !Number.isFinite(ask) || ask <= 0) {
+    return { allowed: true, tollRatio15: 0, rejectionReason: null };
+  }
+  const spread = Math.max(0.01, ask - bid);
+  const thetaPerDay =
+    typeof dailyTheta === "number" && Number.isFinite(dailyTheta)
+      ? Math.abs(dailyTheta)
+      : 0.15;
+  const theta15m = thetaPerDay * (thetaWindowMins / 390);
+  const tollRatio15 =
+    (Math.abs(absDelta) * 1.25 * atr5m - spread - theta15m) / Math.max(0.01, ask);
+
+  if (tollRatio15 < MIN_TOLL_CLEARANCE_RATIO_15M) {
+    return {
+      allowed: false,
+      tollRatio15: Number(tollRatio15.toFixed(4)),
+      rejectionReason: "TOLL_CLEARANCE_BELOW_MIN",
+    };
+  }
+  if (
+    Math.abs(absDelta) < LOW_DELTA_FRAGILITY_THRESHOLD &&
+    tollRatio15 > MAX_LOW_DELTA_TOLL_RATIO_15M
+  ) {
+    return {
+      allowed: false,
+      tollRatio15: Number(tollRatio15.toFixed(4)),
+      rejectionReason: "LOW_DELTA_GLASS_JAW",
+    };
+  }
+  return {
+    allowed: true,
+    tollRatio15: Number(tollRatio15.toFixed(4)),
+    rejectionReason: null,
+  };
+}
+
 /**
  * Formats an ISO expiration date (YYYY-MM-DD) into clear human strings and Robinhood tab names
  */
@@ -417,6 +475,20 @@ export async function selectSmallAccountContract(params: {
       const entryAsk = ask > 0 ? ask : mid;
       if (entryAsk > 1.00 || entryAsk < 0.15) {
         return null;
+      }
+
+      if (effectiveAtr5m > 0) {
+        const chosenToll = evaluateContractTollClearance({
+          absDelta: delta,
+          atr5m: effectiveAtr5m,
+          bid,
+          ask: entryAsk,
+          dailyTheta: chosen.dailyTheta,
+          thetaWindowMins: 15,
+        });
+        if (!chosenToll.allowed) {
+          return null;
+        }
       }
 
       const contractsQty: 1 = 1;

@@ -201,6 +201,23 @@ export interface DailyTradeStore {
   bookCenterHistoryByTicker?: Record<string, number[]>;
   bookCenterLastTsByTicker?: Record<string, number>;
   bouncedPutWalls?: Record<string, number>;
+  lastFlowTriggerTsByTicker?: Record<
+    string,
+    {
+      lastBarTs?: number;
+      prevClose?: number;
+      prevOpen?: number;
+      prevLow?: number;
+      prevHigh?: number;
+      prevFlowVwap?: number;
+      prev2Low?: number;
+      prev2High?: number;
+      prev2Open?: number;
+      prev2Close?: number;
+      bullTs?: number;
+      bearTs?: number;
+    }
+  >;
 }
 
 export interface SelectedOptionContract {
@@ -274,6 +291,10 @@ export interface TradeEvaluationParams {
   dataSource?: string;
   referenceSpotPrice?: number;
   contractsAlreadyAnchored?: boolean;
+  /** True when live option-chain structural walls are active; false disables proxy Zero-Gamma setups */
+  hasLiveStructuralWalls?: boolean;
+  /** Optional explicit lag (minutes) since latest Flow VWAP cross / local 5m turn */
+  entryLagMins?: number;
   signal?: AbortSignal;
 }
 

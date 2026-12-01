@@ -233,14 +233,104 @@ export function evaluateActivePositionStepA(input: {
   // Strict pessimistic ordering: evaluate existing standing stops/ratchets against prior-bar peak (< t)
   // BEFORE updating peakOptionPnlPct from the current bar/tick.
   const prevPeakOptionPnlPct = activePos.peakOptionPnlPct ?? 0;
-  const optStopEval = evaluateOptionRiskStop({
+
+  // Intrabar Bid repricing across bar open / adverse / favorable extremes (pessimistic zero-lookahead).
+  // For live real-time ticks (`LIVE_CHAIN_BID`), `exitFillPrice` is already the real-time intrabar Bid.
+  const openSpot = posCandle ? posCandle.open : posSpotPrice;
+  const advSpot = posCandle ? (isCall ? posCandle.low : posCandle.high) : posSpotPrice;
+  const favSpot = posCandle ? (isCall ? posCandle.high : posCandle.low) : posSpotPrice;
+  let openBid = exitFillPrice;
+  let advBid = exitFillPrice;
+  let favBid = exitFillPrice;
+
+  const curBarTsEarly = posCandle?.timestamp ?? 0;
+  const isNewBarForIntrabar =
+    Boolean(posCandle) &&
+    ((curBarTsEarly > 0 && curBarTsEarly > (activePos.lastCandleTs ?? 0)) ||
+      (!activePos.lastCandleTs && nowTs > (activePos.openedTs || nowTs)));
+
+  if (
+    posCandle &&
+    isNewBarForIntrabar &&
+    posCandle.high > posCandle.low &&
+    activePos.strike > 0 &&
+    nowTs > (activePos.openedTs || nowTs) &&
+    exitQuoteSource !== "LIVE_CHAIN_BID"
+  ) {
+    const halfSpread =
+      typeof liveAsk === "number" &&
+      typeof liveBid === "number" &&
+      liveBid > 0 &&
+      liveAsk >= liveBid
+        ? Math.max(0.01, (liveAsk - liveBid) / 2)
+        : typeof activePos.optionAsk === "number" &&
+            typeof activePos.optionBid === "number" &&
+            activePos.optionAsk >= activePos.optionBid
+          ? Math.max(0.01, (activePos.optionAsk - activePos.optionBid) / 2)
+          : 0.01;
+    const baseIvRef =
+      typeof activePos.entryIv === "number" &&
+      Number.isFinite(activePos.entryIv) &&
+      activePos.entryIv >= MIN_REALISTIC_OPTION_IV
+        ? activePos.entryIv
+        : Math.max(
+            MIN_REALISTIC_OPTION_IV,
+            solveImpliedVol(
+              Math.max(0.02, activePos.btoOptionMid || entryFillPrice),
+              activePos.btoSpotPrice,
+              activePos.strike,
+              tEntry,
+              isCall
+            )
+          );
+    const closeSpotRef = clampToCandleRange(posSpotPrice, posCandle);
+    const bsCloseMid = repriceOptionBSExact(
+      closeSpotRef,
+      activePos.strike,
+      tRemaining,
+      baseIvRef,
+      isCall
+    );
+    const targetCloseMid = exitFillPrice + halfSpread;
+    const ivAnchorScale =
+      bsCloseMid > 0.03 ? Math.max(0.4, Math.min(2.5, targetCloseMid / bsCloseMid)) : 1;
+    const posStrike = activePos.strike;
+    const repriceIntrabarBid = (s: number): number => {
+      const rawMid = repriceOptionBSExact(s, posStrike, tRemaining, baseIvRef, isCall);
+      const scaledMid = bsCloseMid > 0.03 ? rawMid * ivAnchorScale : rawMid + (targetCloseMid - bsCloseMid);
+      return Math.max(0.01, Number((scaledMid - halfSpread).toFixed(2)));
+    };
+    openBid = repriceIntrabarBid(openSpot);
+    advBid = Math.min(exitFillPrice, repriceIntrabarBid(advSpot));
+    favBid = Math.max(exitFillPrice, repriceIntrabarBid(favSpot));
+  }
+
+  const openOptionPnlPct = Number(
+    (((openBid - entryFillPrice) / Math.max(0.01, entryFillPrice)) * 100).toFixed(2)
+  );
+  const adverseOptionPnlPct = Number(
+    (((advBid - entryFillPrice) / Math.max(0.01, entryFillPrice)) * 100).toFixed(2)
+  );
+  const favorableOptionPnlPct = Number(
+    (((favBid - entryFillPrice) / Math.max(0.01, entryFillPrice)) * 100).toFixed(2)
+  );
+
+  // Standing -45% hard option stop tested strictly against adverse extreme FIRST (zero lookahead)
+  const hardStopEval = evaluateOptionRiskStop({
     entryPrice: entryFillPrice,
-    currentPrice: exitFillPrice,
+    currentPrice: advBid,
     heldMinutes: rawHeldMin,
     peakPnlPct: prevPeakOptionPnlPct,
+    stallMinutes: 999_999,
   });
 
-  const closePosition = (reason: string, overrideFillPct?: number) => {
+  const closePosition = (
+    reason: string,
+    overrideFillPct?: number,
+    overrideExitSpot?: number,
+    overrideRawBid?: number,
+    allowExactRatchetFill?: boolean
+  ) => {
     const needsCap =
       isEodCutoff ||
       etTotalMinutes >= sessionBounds.rthCloseMins ||
@@ -252,15 +342,17 @@ export function evaluateActivePositionStepA(input: {
     activePos!.remainingQty = 0;
     activePos!.closedAt = exitTimeStr;
     activePos!.closedTs = cappedTs;
-    const clampedExitSpot = clampToCandleRange(posSpotPrice, posCandle);
+    const targetExitSpot = typeof overrideExitSpot === "number" ? overrideExitSpot : posSpotPrice;
+    const clampedExitSpot = clampToCandleRange(targetExitSpot, posCandle);
     const clampedSpotMovePct = isCall
       ? ((clampedExitSpot - activePos!.btoSpotPrice) / activePos!.btoSpotPrice) * 100
       : ((activePos!.btoSpotPrice - clampedExitSpot) / activePos!.btoSpotPrice) * 100;
+    const targetRawBid = typeof overrideRawBid === "number" && overrideRawBid > 0 ? overrideRawBid : rawExitPrice;
     const realizableExitBid = clampOptionPriceToGreekEnvelope(
       activePos!.btoSpotPrice,
       clampedExitSpot,
       entryFillPrice,
-      rawExitPrice,
+      targetRawBid,
       isCall,
       heldMin,
       {
@@ -272,12 +364,14 @@ export function evaluateActivePositionStepA(input: {
     );
     const clampedExitFill =
       typeof overrideFillPct === "number" && Number.isFinite(overrideFillPct)
-        ? Number(
-            Math.min(
-              realizableExitBid,
-              Math.max(0.01, Number((entryFillPrice * (1 + overrideFillPct / 100)).toFixed(2)))
-            ).toFixed(2)
-          )
+        ? allowExactRatchetFill
+          ? Number(Math.max(0.01, Number((entryFillPrice * (1 + overrideFillPct / 100)).toFixed(2))).toFixed(2))
+          : Number(
+              Math.min(
+                realizableExitBid,
+                Math.max(0.01, Number((entryFillPrice * (1 + overrideFillPct / 100)).toFixed(2)))
+              ).toFixed(2)
+            )
         : realizableExitBid;
     const clampedOptPnlPct = Number(
       (((clampedExitFill - entryFillPrice) / Math.max(0.01, entryFillPrice)) * 100).toFixed(2)
@@ -588,15 +682,15 @@ export function evaluateActivePositionStepA(input: {
     ((etHours === 10 && etMinutes >= 45) || etHours === 11);
   const isElapsedChopTimeStop = rawHeldMin >= 30 && rawHeldMin <= 90;
 
-  // Strict pessimistic evaluation of progressive option-% profit ratchet (+30%->BE, +60%->+25%, +100%->trail)
-  // and Flux-Flip MFE Harvest (>= +50% MFE + confirmed netFluxJ flip) BEFORE raising peakOptionPnlPct.
+  // Strict pessimistic intrabar evaluation of Profit Lock (+28% -> +12%) and Fixed TP50 (+50%)
+  // evaluated intrabar at Bid (`evaluateOnCloseOnly: false`) BEFORE raising peakOptionPnlPct.
   const ratchetEval = evaluateOptionProfitRatchet({
     isCall,
     prevPeakOptionPnlPct,
-    adverseOptionPnlPct: pnlOptionPct,
+    adverseOptionPnlPct,
     closeOptionPnlPct: pnlOptionPct,
-    favorableOptionPnlPct: pnlOptionPct,
-    openOptionPnlPct: pnlOptionPct,
+    favorableOptionPnlPct,
+    openOptionPnlPct,
     chi: exitChi,
     netFluxJ: exitFlux,
     hasPostEntryBarElapsed,
@@ -604,14 +698,24 @@ export function evaluateActivePositionStepA(input: {
     isAlignedTrendRegime,
     heldMinutes: rawHeldMin,
     onFavorableSideOfVwap,
-    evaluateOnCloseOnly: true,
+    evaluateOnCloseOnly: false,
+    fixedTpHarvestPct: 50,
     prevPeakSpotMfePct,
     peakSpotMfePct: activePos.peakFavorableSpotMfePct ?? 0,
   });
+
+  // 25m Failed-Impulse Exit (replaces legacy 75m -38% stall stop):
+  // if heldMinutes >= 25 && peakOptionPnlPct < 20 && currentOptionPnlPct <= -15, exit at Bid.
+  const earlyStallEval = evaluateOptionRiskStop({
+    entryPrice: entryFillPrice,
+    currentPrice: exitFillPrice,
+    heldMinutes: rawHeldMin,
+    peakPnlPct: ratchetEval.nextPeakOptionPnlPct,
+  });
+
   if (
-    !posCandle ||
-    isNewBarAfterEntry ||
-    (exitQuoteSource === "LIVE_CHAIN_BID" && ratchetEval.nextPeakOptionPnlPct >= 60)
+    !hardStopEval.triggered &&
+    (!posCandle || isNewBarAfterEntry || exitQuoteSource === "LIVE_CHAIN_BID")
   ) {
     activePos.peakOptionPnlPct = ratchetEval.nextPeakOptionPnlPct;
   }
@@ -624,7 +728,38 @@ export function evaluateActivePositionStepA(input: {
         : "15:55 PM ET HARD MARKET CLOSE CUTOFF"
     );
   }
-  // 1B. STC: BOUNDARY_FLUX_REVERSAL_LOCK (confirmed 5m bar close; shielded during opening 15m aligned trend)
+  // 1A. STC: -45% HARD OPTION STOP (adverse extreme checked FIRST — strict zero-lookahead ordering)
+  else if (hardStopEval.triggered) {
+    closePosition(
+      "OPTION HARD STOP HIT (-45% MAX LOSS)",
+      undefined,
+      advSpot,
+      advBid
+    );
+  }
+  // 1B. STC: INTRABAR BID PROFIT LOCK (+28% -> +12%) & FIXED +50% TP HARVEST (TP50)
+  // Fires intrabar on LIVE_CHAIN_BID ticks and on confirmed post-entry 5m bars (never on delayed same-bar entry ticks).
+  else if (
+    (!posCandle || isNewBarAfterEntry || exitQuoteSource === "LIVE_CHAIN_BID") &&
+    ratchetEval.triggered &&
+    ratchetEval.reason
+  ) {
+    const isFixedTp = /FIXED TP1 HARVEST/i.test(ratchetEval.reason);
+    closePosition(
+      ratchetEval.reason,
+      ratchetEval.fillPnlPct ?? undefined,
+      isFixedTp ? favSpot : posSpotPrice,
+      isFixedTp ? favBid : exitFillPrice,
+      true
+    );
+  }
+  // 1C. STC: 25M FAILED-IMPULSE EXIT (held >= 25m && peak < 20% && current <= -15% at Bid)
+  else if (earlyStallEval.triggered && earlyStallEval.reason === "OPTION_STALL_STOP_25") {
+    closePosition(
+      `EARLY FAILED-IMPULSE EXIT (${STALL_STOP_MINUTES}M <20% MFE <=-${earlyStallEval.activeStopLossPct}%)`
+    );
+  }
+  // 1D. STC: BOUNDARY_FLUX_REVERSAL_LOCK (confirmed 5m bar close; shielded during opening 15m aligned trend)
   else if (
     (!posCandle || isNewBarAfterEntry) &&
     hasPostEntryBarElapsed &&
@@ -635,11 +770,7 @@ export function evaluateActivePositionStepA(input: {
   ) {
     closePosition("BOUNDARY_FLUX_REVERSAL_LOCK");
   }
-  // 1C. STC: PROGRESSIVE OPTION-% PROFIT RATCHET / FLUX-FLIP MFE HARVEST (confirmed 5m bar close only)
-  else if ((!posCandle || isNewBarAfterEntry) && ratchetEval.triggered && ratchetEval.reason) {
-    closePosition(ratchetEval.reason, ratchetEval.fillPnlPct ?? undefined);
-  }
-  // 1D. STC: STAGE 3 STRUCTURAL WALL HARVEST (PUT WALL / CALL WALL within $0.35)
+  // 1E. STC: STAGE 3 STRUCTURAL WALL HARVEST (PUT WALL / CALL WALL within $0.35)
   else if (
     pnlOptionPct >= 25 &&
     ((!isCall && posPutWall > 0 && posPutWall < activePos.btoSpotPrice && posSpotPrice <= posPutWall + 0.35) ||
@@ -716,11 +847,11 @@ export function evaluateActivePositionStepA(input: {
   ) {
     closePosition("TARGET 1 HIT · FULL PROFIT EXIT (1 CONTRACT)");
   }
-  // 6. STC (STOP LOSS / LEVEL INVALIDATION / OPTION -45% HARD STOP OR 75M -38% STALL STOP)
+  // 6. STC (STOP LOSS / LEVEL INVALIDATION / OPTION -45% HARD STOP)
   else if (
     (isCall && (posCandle ? posCandle.close : posSpotPrice) <= activePos.stopLossSpot) ||
     (!isCall && (posCandle ? posCandle.close : posSpotPrice) >= activePos.stopLossSpot) ||
-    optStopEval.triggered
+    earlyStallEval.triggered
   ) {
     const closeRefSpot = posCandle ? posCandle.close : posSpotPrice;
     const isBreakeven =
@@ -730,14 +861,14 @@ export function evaluateActivePositionStepA(input: {
       pnlOptionPct > 0 &&
       ((isCall && activePos.stopLossSpot > activePos.btoSpotPrice + 0.01 && closeRefSpot > activePos.btoSpotPrice) ||
        (!isCall && activePos.stopLossSpot < activePos.btoSpotPrice - 0.01 && closeRefSpot < activePos.btoSpotPrice));
-    const isOptionHardStop = !isBreakeven && !isTrailingProfit && optStopEval.triggered;
+    const isOptionHardStop = !isBreakeven && !isTrailingProfit && earlyStallEval.triggered;
     const reason = isTrailingProfit
       ? "TRAILING PROFIT LOCKED"
       : isBreakeven
         ? "BREAKEVEN STOP HIT"
         : isOptionHardStop
-          ? optStopEval.reason === "OPTION_STALL_STOP_25"
-            ? `OPTION STALL STOP HIT (-${optStopEval.activeStopLossPct}% ${STALL_STOP_MINUTES}M THETA CAP)`
+          ? earlyStallEval.reason === "OPTION_STALL_STOP_25"
+            ? `EARLY FAILED-IMPULSE EXIT (${STALL_STOP_MINUTES}M <20% MFE <=-${earlyStallEval.activeStopLossPct}%)`
             : "OPTION HARD STOP HIT (-45% MAX LOSS)"
           : "STOP LOSS / LEVEL INVALIDATION";
     closePosition(reason);

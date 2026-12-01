@@ -44,9 +44,11 @@ import {
 } from "../lib/alphaScorer";
 import {
   DEFAULT_HARD_OPTION_STOP_LOSS_PCT,
+  STALL_STOP_MINUTES,
   evaluateOptionRiskStop,
 } from "../lib/bracketOrderEngine";
-import { evaluateOptionProfitRatchet } from "../lib/execution/profitRatchet";
+import { evaluateContractTollClearance } from "../lib/execution/contractRouter";
+import { evaluateOptionProfitRatchet, PROFIT_LOCK_ARM_PCT } from "../lib/execution/profitRatchet";
 import { MAX_OPTION_DELTA, resolveMinOptionDelta } from "../lib/positionSizer";
 import {
   AFTERNOON_DTE_SHIFT_REM_MINS,
@@ -282,6 +284,22 @@ function selectRegimeAdaptiveBacktestContract(params: {
           );
           if (modeledAdverseBid <= hardStopBid) {
             hasRejectedFragileNearAtm0Dte = true;
+            continue;
+          }
+        }
+        if (effectiveAtr5m > 0) {
+          const tollEval = evaluateContractTollClearance({
+            absDelta,
+            atr5m: effectiveAtr5m,
+            bid: quote.bid,
+            ask: quote.ask,
+            dailyTheta: quote.thetaPerDay,
+            thetaWindowMins: 15,
+          });
+          if (!tollEval.allowed) {
+            if (tollEval.rejectionReason === "LOW_DELTA_GLASS_JAW" && dteDays === 0) {
+              hasRejectedFragileNearAtm0Dte = true;
+            }
             continue;
           }
         }
@@ -994,13 +1012,27 @@ async function run10DaySniperAudit() {
             isAlignedTrendRegime,
             heldMinutes,
             onFavorableSideOfVwap,
-            evaluateOnCloseOnly: true,
+            evaluateOnCloseOnly: false,
+            fixedTpHarvestPct: 50,
             prevPeakSpotMfePct,
             peakSpotMfePct: runningPeakSpotMfePct,
           });
+          const hardStopEvalBt = evaluateOptionRiskStop({
+            entryPrice: activePosition.entryAsk,
+            currentPrice: advBarQuote.bid,
+            heldMinutes,
+            peakPnlPct: prevPeakOptionPnlPct,
+            stallMinutes: 999_999,
+          });
+          const earlyStallEvalBt = evaluateOptionRiskStop({
+            entryPrice: activePosition.entryAsk,
+            currentPrice: curCloseQuote.bid,
+            heldMinutes,
+            peakPnlPct: ratchetEval.nextPeakOptionPnlPct,
+          });
           activePosition.peakOptionPnlPct = ratchetEval.nextPeakOptionPnlPct;
           activePosition.peakSpotMfePct = runningPeakSpotMfePct;
-          if (!activePosition.optBeArmed && activePosition.peakOptionPnlPct >= 30) {
+          if (!activePosition.optBeArmed && activePosition.peakOptionPnlPct >= PROFIT_LOCK_ARM_PCT) {
             activePosition.optBeArmed = true;
           }
 
@@ -1021,7 +1053,37 @@ async function run10DaySniperAudit() {
             const dirMove = isCall ? exitSpot - activePosition.entrySpot : activePosition.entrySpot - exitSpot;
             outcomeR = Number((dirMove / initialRisk).toFixed(2));
           }
-          // 2. Underlying Stop Loss (Conservative adverse extreme check first)
+          // 1A. Option-Level Hard -45% Stop (adverse extreme first — exact bracketStateMachine parity)
+          else if (hardStopEvalBt.triggered) {
+            exitTriggered = true;
+            exitSpot = isCall ? bar.low : bar.high;
+            limitFillOptionPrice = Number(Math.max(0.05, advBarQuote.bid).toFixed(2));
+            exitReason = "OPTION HARD STOP HIT (-45% MAX LOSS)";
+            const dirMove = isCall ? exitSpot - activePosition.entrySpot : activePosition.entrySpot - exitSpot;
+            outcomeR = Number((dirMove / initialRisk).toFixed(2));
+          }
+          // 1B. Intrabar Bid Profit Lock (+28% -> +12%) & Fixed +50% TP Harvest (100% live parity)
+          else if (ratchetEval.triggered && ratchetEval.reason) {
+            exitTriggered = true;
+            const isFixedTpBt = /FIXED TP1 HARVEST/i.test(ratchetEval.reason);
+            exitSpot = isFixedTpBt ? (isCall ? bar.high : bar.low) : bar.close;
+            const fillPct = ratchetEval.fillPnlPct ?? curOptPnlPct;
+            const rawLimitPrice = Math.max(0.01, activePosition.entryAsk * (1 + fillPct / 100));
+            limitFillOptionPrice = Number(Math.max(0.05, rawLimitPrice).toFixed(2));
+            exitReason = ratchetEval.reason;
+            const dirMove = isCall ? exitSpot - activePosition.entrySpot : activePosition.entrySpot - exitSpot;
+            outcomeR = Number((dirMove / initialRisk).toFixed(2));
+          }
+          // 1C. 25m Failed-Impulse Exit (held >= 25m && peak < 20% && current <= -15% at Bid)
+          else if (earlyStallEvalBt.triggered && earlyStallEvalBt.reason === "OPTION_STALL_STOP_25") {
+            exitTriggered = true;
+            exitSpot = bar.close;
+            limitFillOptionPrice = Number(Math.max(0.05, curCloseQuote.bid).toFixed(2));
+            exitReason = `EARLY FAILED-IMPULSE EXIT (${STALL_STOP_MINUTES}M <20% MFE <=-${earlyStallEvalBt.activeStopLossPct}%)`;
+            const dirMove = isCall ? exitSpot - activePosition.entrySpot : activePosition.entrySpot - exitSpot;
+            outcomeR = Number((dirMove / initialRisk).toFixed(2));
+          }
+          // 2. Underlying Stop Loss (Conservative adverse extreme check)
           else if (
             (isCall && bar.low <= activePosition.stopLossSpot) ||
             (!isCall && bar.high >= activePosition.stopLossSpot)
@@ -1032,21 +1094,7 @@ async function run10DaySniperAudit() {
             const dirMove = isCall ? exitSpot - activePosition.entrySpot : activePosition.entrySpot - exitSpot;
             outcomeR = Number((dirMove / initialRisk).toFixed(2));
           }
-          // 2B. Option-Level Hard -45% Stop or 75m -38% Theta-Stall Tightener
-          else if (optStopEval.triggered) {
-            exitTriggered = true;
-            exitSpot = bar.close;
-            limitFillOptionPrice = Number(
-              Math.min(openBarQuote.bid, optStopEval.activeStopPrice).toFixed(2)
-            );
-            exitReason =
-              optStopEval.reason === "OPTION_STALL_STOP_25"
-                ? `OPTION STALL STOP HIT (-${optStopEval.activeStopLossPct}% 75M THETA CAP)`
-                : "OPTION HARD STOP HIT (-45% MAX LOSS)";
-            const dirMove = isCall ? exitSpot - activePosition.entrySpot : activePosition.entrySpot - exitSpot;
-            outcomeR = Number((dirMove / initialRisk).toFixed(2));
-          }
-          // 2B2. Canonical BOUNDARY_FLUX_REVERSAL_LOCK (100% live bracketStateMachine 1B parity)
+          // 2B2. Canonical BOUNDARY_FLUX_REVERSAL_LOCK (100% live bracketStateMachine 1D parity)
           else if (
             heldMinutes >= 5 &&
             !(isAlignedTrendRegime && onFavorableSideOfVwap && heldMinutes < 15) &&
@@ -1058,23 +1106,6 @@ async function run10DaySniperAudit() {
             exitSpot = bar.close;
             limitFillOptionPrice = Number(Math.max(0.05, curCloseQuote.bid).toFixed(2));
             exitReason = "BOUNDARY_FLUX_REVERSAL_LOCK";
-            const dirMove = isCall ? exitSpot - activePosition.entrySpot : activePosition.entrySpot - exitSpot;
-            outcomeR = Number((dirMove / initialRisk).toFixed(2));
-          }
-          // 2C. Canonical Progressive Option-% Profit Ratchet & Flux-Flip MFE Harvest (100% live parity)
-          else if (ratchetEval.triggered && ratchetEval.reason) {
-            exitTriggered = true;
-            exitSpot = bar.close;
-            const fillPct = ratchetEval.fillPnlPct ?? curOptPnlPct;
-            const rawLimitPrice = Math.max(0.01, activePosition.entryAsk * (1 + fillPct / 100));
-            const realizableBarBid =
-              ratchetEval.reason === "FLUX_FLIP_MFE_HARVEST"
-                ? Math.max(0.05, curCloseQuote.bid)
-                : Math.max(0.05, openBarQuote.bid, curCloseQuote.bid, advBarQuote.bid);
-            limitFillOptionPrice = Number(
-              Math.min(realizableBarBid, rawLimitPrice).toFixed(2)
-            );
-            exitReason = ratchetEval.reason;
             const dirMove = isCall ? exitSpot - activePosition.entrySpot : activePosition.entrySpot - exitSpot;
             outcomeR = Number((dirMove / initialRisk).toFixed(2));
           }

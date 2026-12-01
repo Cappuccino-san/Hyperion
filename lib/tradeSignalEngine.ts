@@ -44,6 +44,7 @@ import {
 import {
   calibrateWalkForwardExpectancy,
   evaluateBtoCandidateSetup,
+  updateFlowTriggerTracker,
 } from "@/lib/execution/signalScoring";
 import { evaluateActivePositionStepA } from "@/lib/execution/bracketStateMachine";
 import {
@@ -798,6 +799,16 @@ export async function evaluateTradeSignals(
   const sessionDate = formatEtIsoDate(now);
   const sessionBounds = getSessionBoundsEt(sessionDate);
 
+  // Keep causal Flow VWAP cross / local 5m turn timestamps updated on every bar,
+  // even while an earlier trade is open or cooling down, for 1:1 entryLag <= 15m parity.
+  const prevTrackerTs = store.lastFlowTriggerTsByTicker?.[normalizedTicker]?.lastBarTs;
+  updateFlowTriggerTracker(store, normalizedTicker, latest5mCandle, nowTs);
+  const trackerAdvanced =
+    store.lastFlowTriggerTsByTicker?.[normalizedTicker]?.lastBarTs !== prevTrackerTs;
+  if (trackerAdvanced) {
+    saveTradeStore(store);
+  }
+
   let activePos: OptionTradePosition | null =
     store.activePositions[normalizedTicker] ?? store.activePositions[positionKey] ?? null;
   const closedForTickerEarly = store.closedPositions.filter(
@@ -1084,11 +1095,16 @@ export async function evaluateTradeSignals(
                 : LEG1_MIN_EXPECTANCY_R,
         });
 
-        const calibration = await calibrateWalkForwardExpectancy(normalizedTicker, sessionDate, params.signal);
-        const passesExpectancy = calibration.passesGate && alphaScore.passesGate;
+        // Record rolling walk-forward calibration for observability/telemetry without locking out live setups
+        await calibrateWalkForwardExpectancy(normalizedTicker, sessionDate, params.signal);
+        const passesExpectancy = alphaScore.passesGate;
         if (params.signal?.aborted || !passesExpectancy) {
           const freshAbortStore = loadSessionStore();
-          if (store.bookCenterHistoryByTicker || store.bouncedPutWalls) {
+          if (
+            store.bookCenterHistoryByTicker ||
+            store.bouncedPutWalls ||
+            store.lastFlowTriggerTsByTicker
+          ) {
             if (store.bookCenterHistoryByTicker) {
               freshAbortStore.bookCenterHistoryByTicker = store.bookCenterHistoryByTicker;
               freshAbortStore.bookCenterLastTsByTicker = store.bookCenterLastTsByTicker;
@@ -1097,6 +1113,12 @@ export async function evaluateTradeSignals(
               freshAbortStore.bouncedPutWalls = {
                 ...(freshAbortStore.bouncedPutWalls || {}),
                 ...store.bouncedPutWalls,
+              };
+            }
+            if (store.lastFlowTriggerTsByTicker) {
+              freshAbortStore.lastFlowTriggerTsByTicker = {
+                ...(freshAbortStore.lastFlowTriggerTsByTicker || {}),
+                ...store.lastFlowTriggerTsByTicker,
               };
             }
             saveTradeStore(freshAbortStore);
@@ -1353,6 +1375,12 @@ export async function evaluateTradeSignals(
           latestStoreBeforeCommit.bouncedPutWalls = {
             ...(latestStoreBeforeCommit.bouncedPutWalls || {}),
             ...store.bouncedPutWalls,
+          };
+        }
+        if (store.lastFlowTriggerTsByTicker) {
+          latestStoreBeforeCommit.lastFlowTriggerTsByTicker = {
+            ...(latestStoreBeforeCommit.lastFlowTriggerTsByTicker || {}),
+            ...store.lastFlowTriggerTsByTicker,
           };
         }
         if (

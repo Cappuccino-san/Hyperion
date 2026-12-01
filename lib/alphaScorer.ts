@@ -1052,7 +1052,6 @@ export function scoreSetupExpectancy(
     flowSnapshot &&
       (typeof flowSnapshot.pecletNumber === "number" || typeof flowSnapshot.impulsePeclet === "number")
   );
-  const isColdStart = sampleTotal < 5;
   let rejectionReason: string | null = null;
   if (regimeClassification.shouldStandAside || regimeClassification.regime === "LOW_EDGE_CHOP") {
     rejectionReason = `REGIME_VETO: ${regimeClassification.reason}`;
@@ -1060,13 +1059,10 @@ export function scoreSetupExpectancy(
     rejectionReason = `RR_BELOW_1_5: ${rrRatio.toFixed(2)} < 1.50`;
   } else if (hasLiveFlow && (fluxScore < 0.45 || compositeFeatureScore < 0.55)) {
     rejectionReason = `WEAK_ALPHA_CONFLUENCE: flux=${fluxScore.toFixed(2)}, score=${compositeFeatureScore.toFixed(2)}`;
-  } else if (isColdStart) {
-    // Cold start (< 5 real trades): admit on standard physics/structural confluence above until posterior Bayes activates
-  } else if (calibratedWinRate < minWinRatePct) {
-    rejectionReason = `LOW_WIN_RATE: ${calibratedWinRate.toFixed(1)}% < ${minWinRatePct.toFixed(1)}%`;
-  } else if (calibratedExpectancyR < minExpectancyR) {
-    rejectionReason = `NEGATIVE_OR_WEAK_EXPECTANCY: +${calibratedExpectancyR.toFixed(2)}R < +${minExpectancyR.toFixed(2)}R`;
   }
+  // Posterior win rate & expectancy (`calibratedWinRate`, `calibratedExpectancyR`, `sampleSize`)
+  // remain computed and returned for telemetry/observability without locking out live setups
+  // (eliminates the LOW_WIN_RATE / posterior feedback death spiral).
 
   return {
     featureBreakdown: {

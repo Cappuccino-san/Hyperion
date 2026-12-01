@@ -11,8 +11,13 @@
  *    exit at bar close (`FLUX_FLIP_MFE_HARVEST`).
  */
 
+export const PROFIT_LOCK_ARM_PCT = 28;
+export const PROFIT_LOCK_FLOOR_PCT = 12;
+export const FIXED_TP_HARVEST_PCT = 50;
+
 export type ProfitRatchetTier =
   | "NONE"
+  | "PROFIT_LOCK_28"
   | "BREAKEVEN_30"
   | "PROFIT_LOCK_60"
   | "PROFIT_TRAIL_100"
@@ -44,8 +49,10 @@ export interface ProfitRatchetInput {
   heldMinutes?: number;
   /** True when confirmed 5m close remains on favorable side of Flow VWAP */
   onFavorableSideOfVwap?: boolean;
-  /** True to evaluate ratchet floor strictly on confirmed 5m bar close rather than intra-bar wicks/ticks */
+  /** True to evaluate ratchet floor strictly on confirmed 5m bar close (default false = intrabar Bid) */
   evaluateOnCloseOnly?: boolean;
+  /** Fixed intrabar TP harvest threshold % (default +50%; pass null to disable fixed TP harvest) */
+  fixedTpHarvestPct?: number | null;
   /** Peak favorable spot MFE % recorded strictly prior to bar t (< t) */
   prevPeakSpotMfePct?: number;
   /** Running peak favorable spot MFE % through bar t */
@@ -77,26 +84,11 @@ export function resolveRatchetFloorForPeak(params: {
   isAlignedTrendRegime?: boolean;
   peakSpotMfePct?: number;
 }): { tier: ProfitRatchetTier; floorPct: number | null } {
-  const { peakOptionPnlPct, isCall, chi, netFluxJ, isAlignedTrendRegime, peakSpotMfePct } = params;
+  const { peakOptionPnlPct, isCall, chi, netFluxJ } = params;
   const peak = Number.isFinite(peakOptionPnlPct) ? peakOptionPnlPct : 0;
-  const hasRealSpotMfeFor60 =
-    typeof peakSpotMfePct !== "number" ||
-    !Number.isFinite(peakSpotMfePct) ||
-    peakSpotMfePct >= 0.25;
 
   const isExtremeRunner =
     (isCall ? chi >= 0.88 && netFluxJ > 0 : chi <= 0.12 && netFluxJ < 0);
-
-  if (isAlignedTrendRegime) {
-    if (peak >= 120) {
-      const floorPct = Number(Math.max(55, peak - 40).toFixed(2));
-      return { tier: "RUNNER_TRAIL_100", floorPct };
-    }
-    if (peak >= 65 && hasRealSpotMfeFor60) {
-      return { tier: "PROFIT_LOCK_60", floorPct: 15 };
-    }
-    return { tier: "NONE", floorPct: null };
-  }
 
   if (peak >= 100) {
     const trailOffset = isExtremeRunner ? 35 : 25;
@@ -109,8 +101,8 @@ export function resolveRatchetFloorForPeak(params: {
   if (peak >= 60) {
     return { tier: "PROFIT_LOCK_60", floorPct: 25 };
   }
-  if (peak >= 30) {
-    return { tier: "BREAKEVEN_30", floorPct: 2 };
+  if (peak >= PROFIT_LOCK_ARM_PCT) {
+    return { tier: "PROFIT_LOCK_28", floorPct: PROFIT_LOCK_FLOOR_PCT };
   }
   return { tier: "NONE", floorPct: null };
 }
@@ -132,7 +124,8 @@ export function evaluateOptionProfitRatchet(
     isAlignedTrendRegime,
     heldMinutes,
     onFavorableSideOfVwap,
-    evaluateOnCloseOnly,
+    evaluateOnCloseOnly = false,
+    fixedTpHarvestPct = FIXED_TP_HARVEST_PCT,
     prevPeakSpotMfePct,
     peakSpotMfePct,
   } = input;
@@ -148,17 +141,9 @@ export function evaluateOptionProfitRatchet(
   });
 
   // Step 2: Pessimistic intrabar check — test adverse extreme against standing floor FIRST
-  const openingShieldActive =
-    (standing.tier === "BREAKEVEN_30" ||
-      (standing.tier === "PROFIT_LOCK_60" &&
-        (Boolean(isAlignedTrendRegime) || closeOptionPnlPct <= 0))) &&
-    typeof heldMinutes === "number" &&
-    heldMinutes < 15 &&
-    onFavorableSideOfVwap === true &&
-    !fluxFlippedAgainst;
   const evalPnlPct = evaluateOnCloseOnly ? closeOptionPnlPct : adverseOptionPnlPct;
 
-  if (!openingShieldActive && standing.floorPct !== null && evalPnlPct <= standing.floorPct) {
+  if (standing.floorPct !== null && evalPnlPct <= standing.floorPct) {
     const fillPnlPct = evaluateOnCloseOnly
       ? Number(closeOptionPnlPct.toFixed(2))
       : typeof openOptionPnlPct === "number" && Number.isFinite(openOptionPnlPct)
@@ -172,7 +157,7 @@ export function evaluateOptionProfitRatchet(
           ? `OPTION PROFIT RATCHET (+100% TRAIL LOCK @ +${standing.floorPct.toFixed(0)}%)`
           : standing.tier === "PROFIT_LOCK_60"
             ? "OPTION PROFIT RATCHET (+60% -> +25% PROFIT LOCK)"
-            : "OPTION PROFIT RATCHET (+30% -> BREAKEVEN LOCK)";
+            : `OPTION PROFIT RATCHET (+${PROFIT_LOCK_ARM_PCT}% -> +${PROFIT_LOCK_FLOOR_PCT}% PROFIT LOCK)`;
 
     return {
       triggered: true,
@@ -199,7 +184,31 @@ export function evaluateOptionProfitRatchet(
     peakSpotMfePct,
   });
 
-  // Step 4: Flux-Flip MFE Harvest on confirmed closed bar (once peak >= +50% and netFluxJ flips)
+  // Step 3B: Fixed intrabar TP50 harvest at Bid (ONLY after surviving standing stop/lock checks!)
+  const favEvalPct = evaluateOnCloseOnly ? closeOptionPnlPct : favorableOptionPnlPct;
+  if (
+    typeof fixedTpHarvestPct === "number" &&
+    Number.isFinite(fixedTpHarvestPct) &&
+    fixedTpHarvestPct > 0 &&
+    favEvalPct >= fixedTpHarvestPct
+  ) {
+    const fillPnlPct =
+      typeof openOptionPnlPct === "number" && Number.isFinite(openOptionPnlPct)
+        ? Number(Math.min(favEvalPct, Math.max(fixedTpHarvestPct, openOptionPnlPct)).toFixed(2))
+        : Number(fixedTpHarvestPct.toFixed(2));
+    return {
+      triggered: true,
+      reason: `INTRABAR FIXED TP1 HARVEST (+${fixedTpHarvestPct}%)`,
+      fillPnlPct,
+      armedTier: standing.tier,
+      armedFloorPct: standing.floorPct,
+      nextPeakOptionPnlPct,
+      nextArmedTier: nextArmed.tier,
+      nextArmedFloorPct: nextArmed.floorPct,
+    };
+  }
+
+  // Step 4: Flux-Flip MFE Harvest on confirmed closed bar (when fixed TP is disabled & peak >= +50%)
   const suppressEarlyTrendFluxFlip =
     Boolean(isAlignedTrendRegime) &&
     onFavorableSideOfVwap === true &&

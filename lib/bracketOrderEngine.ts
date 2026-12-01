@@ -25,9 +25,9 @@ import {
 } from "@/lib/gaiaSessionGuards";
 
 export const DEFAULT_HARD_OPTION_STOP_LOSS_PCT = 45;
-export const STALL_STOP_MINUTES = 75;
+export const STALL_STOP_MINUTES = 25;
 export const STALL_MIN_PROFIT_PCT = 20;
-export const STALL_TIGHTENED_LOSS_PCT = 38;
+export const STALL_TIGHTENED_LOSS_PCT = 15;
 
 export interface OptionRiskStopEvaluation {
   triggered: boolean;

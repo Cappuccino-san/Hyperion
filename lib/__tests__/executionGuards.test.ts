@@ -39,8 +39,14 @@ import {
 } from "../executionLease";
 import { resetPersistenceMemCachesForTests } from "../persistenceStore";
 import { evaluateBtoCandidateSetup } from "../execution/signalScoring";
-import { selectSmallAccountContract } from "../execution/contractRouter";
-import { classifyMarketRegime } from "../alphaScorer";
+import {
+  evaluateContractTollClearance,
+  selectSmallAccountContract,
+} from "../execution/contractRouter";
+import { evaluateOptionProfitRatchet } from "../execution/profitRatchet";
+import { evaluateOptionRiskStop } from "../bracketOrderEngine";
+import { classifyMarketRegime, scoreSetupExpectancy } from "../alphaScorer";
+import { cloneDefaultAlphaPriors } from "../persistenceStore";
 import { GaiaSignalFsm, computeCausalEquilibriumDispersion, type GaiaBarData } from "../gaiaSignalFsm";
 import { GET as getSignalsRoute, POST as postSignalsRoute } from "../../app/api/signals/route";
 import { POST as postDiscordRoute } from "../../app/api/discord/route";
@@ -1180,18 +1186,18 @@ test("afternoon 0DTE OTM ban (>= 12:30 ET), +2σ target1Spot cap, BOUNDARY_FLUX_
     id: "SPY-CALL-MFE-TEST",
     ticker: "SPY",
     contractType: "CALL",
-    contractLabel: "SPY 261118 734C (0 DTE · $0.50)",
-    strike: 734,
+    contractLabel: "SPY 261118 735C (0 DTE · $0.90)",
+    strike: 735,
     expiration: sessionDate,
     setupName: "Zero-Gamma Flip & Flux Reclaim [BTO CALL]",
     status: "OPEN",
     btoSpotPrice: 731.12,
-    btoOptionMid: 0.49,
-    optionBid: 0.48,
-    optionAsk: 0.50,
+    btoOptionMid: 0.89,
+    optionBid: 0.88,
+    optionAsk: 0.90,
     contractsQty: 1,
     remainingQty: 1,
-    totalOutlay: 50,
+    totalOutlay: 90,
     target1Spot: 733.65,
     target2Spot: 745.0,
     stopLossSpot: 729.5,
@@ -1209,10 +1215,10 @@ test("afternoon 0DTE OTM ban (>= 12:30 ET), +2σ target1Spot cap, BOUNDARY_FLUX_
     prevSpotPrices: { SPY: 731.12 },
   });
 
-  // Bar +15m: SPY rallies +0.22% MFE ($732.73 >= +$1.45) with positive netFluxJ -> stays OPEN, records MFE
+  // Bar +15m: SPY rallies +0.20% MFE ($732.58 >= +$1.45, below +50% TP50) with positive netFluxJ -> stays OPEN, records MFE
   await evaluateTradeSignals({
     ticker: "SPY",
-    spotPrice: 732.7,
+    spotPrice: 732.58,
     callWall: 750,
     putWall: 728,
     zeroGamma: 730.5,
@@ -1221,14 +1227,14 @@ test("afternoon 0DTE OTM ban (>= 12:30 ET), +2σ target1Spot cap, BOUNDARY_FLUX_
     isHistoricalBackfill: true,
     latest5mCandle: {
       open: 731.5,
-      high: 732.75,
+      high: 732.6,
       low: 731.4,
-      close: 732.7,
+      close: 732.58,
       sma34: 731.0,
       timestamp: entryTs + 900,
       flowSnapshot: {
         timestamp: entryTs + 900,
-        spot: 732.7,
+        spot: 732.58,
         flowVwap: 731.2,
         ceilingShareChi: 0.65,
         pecletNumber: 1.5,
@@ -2059,8 +2065,11 @@ test("2026-11-30 0/2 Morning Audit Regressions: wall union, 5m BULL div veto, ZG
     store: harvestStore as any,
     emittedAlerts: [],
   });
-  assert.equal(harvestRes, null, "FLUX_FLIP_MFE_HARVEST (>= +50% MFE) must still fire on confirmed flux flip");
-  assert.equal((harvestStore.closedPositions[0] as any)?.exitReason, "FLUX_FLIP_MFE_HARVEST");
+  assert.equal(harvestRes, null, "Intrabar profit lock (+28% -> +12%) must fire cleanly on +55% peak pullback");
+  assert.match(
+    (harvestStore.closedPositions[0] as any)?.exitReason ?? "",
+    /OPTION PROFIT RATCHET \(\+28% -> \+12% PROFIT LOCK\)|FLUX_FLIP_MFE_HARVEST/
+  );
 
   // 3. QQQ 10:31 AM: 5m BULL div veto, Pe=-1.13 rejection, 30m non-veto, and classifyMarketRegime ZG proximity
   const qqqEntryTs = Math.floor(new Date("2026-11-30T10:31:00-05:00").getTime() / 1000);
@@ -2281,4 +2290,331 @@ test("2026-11-30 0/2 Morning Audit Regressions: wall union, 5m BULL div veto, ZG
     "Rejecting far-OTM 0DTE 649P must cleanly fall through to qualifying 1DTE 650P"
   );
   assert.equal(qqqFallbackTo1Dte?.strike, 650);
+});
+
+test("$100 Core Microstructure Package: unstarved scoreSetupExpectancy, entryLag<=15m, live-wall ZG, toll/glass-jaw guard, +28->+12/TP50, and 25m failed-impulse exit", async () => {
+  // 1. scoreSetupExpectancy: eliminates LOW_WIN_RATE feedback death spiral while preserving REGIME_VETO & telemetry
+  const priors = cloneDefaultAlphaPriors();
+  const strongFlow = {
+    timestamp: 1795968000,
+    spot: 680,
+    flowVwap: 679.2,
+    upper1s: 681.2,
+    lower1s: 677.2,
+    upper2s: 683.2,
+    lower2s: 675.2,
+    upper1Sigma: 681.2,
+    lower1Sigma: 677.2,
+    upper2Sigma: 683.2,
+    lower2Sigma: 675.2,
+    sigma: 2.0,
+    variance: 4.0,
+    cumGammaWeight: 100,
+    totalWeight: 100,
+    signedGammaAcceleration: 0,
+    count: 12,
+    ceilingShareChi: 0.72,
+    netFluxJ: 2.4,
+    pecletNumber: 2.1,
+    gammaRegime: "POSITIVE_GAMMA" as const,
+    bandSignal: null,
+    impulseChi: 0.72,
+    impulsePeclet: 2.1,
+    deltaChi6Bar: 0.08,
+    deltaImpulseChi6Bar: 0.08,
+    deltaNetFlux6Bar: 3.0,
+  };
+  const trendRegime = classifyMarketRegime({
+    spotPrice: 680,
+    callWall: 688,
+    putWall: 672,
+    zeroGamma: 679,
+    netGex: 12,
+    flowSnapshot: strongFlow,
+    directionHint: "CALL",
+  });
+  const unstarved = scoreSetupExpectancy({
+    direction: "CALL",
+    setupName: "Gaia Advection Breakout",
+    spotPrice: 680,
+    stopLossSpot: 678.5,
+    target1Spot: 683.0,
+    target2Spot: 686.0,
+    callWall: 688,
+    putWall: 672,
+    zeroGamma: 679,
+    flowSnapshot: strongFlow,
+    regimeClassification: trendRegime,
+    priors,
+    priorSamples: [
+      { regime: "ZERO_GAMMA_FLIP", won: false, rMultiple: -1.0 },
+      { regime: "ZERO_GAMMA_FLIP", won: false, rMultiple: -1.0 },
+      { regime: "ZERO_GAMMA_FLIP", won: false, rMultiple: -1.0 },
+      { regime: "ZERO_GAMMA_FLIP", won: false, rMultiple: -1.0 },
+      { regime: "ZERO_GAMMA_FLIP", won: false, rMultiple: -1.0 },
+      { regime: "ZERO_GAMMA_FLIP", won: false, rMultiple: -1.0 },
+    ],
+  });
+  assert.equal(unstarved.passesGate, true, "Low posterior WR must NOT trigger LOW_WIN_RATE lockout");
+  assert.equal(unstarved.rejectionReason, null);
+  assert.ok(unstarved.calibratedWinRate < 40, "Posterior calibratedWinRate telemetry must still be recorded");
+
+  const chopRegime = classifyMarketRegime({
+    spotPrice: 680,
+    callWall: 688,
+    putWall: 672,
+    zeroGamma: 679,
+    netGex: 12,
+    flowSnapshot: { ...strongFlow, pecletNumber: 0.65, impulsePeclet: 0.65 },
+    directionHint: "CALL",
+  });
+  const chopBlocked = scoreSetupExpectancy({
+    direction: "CALL",
+    setupName: "Gaia Advection Breakout",
+    spotPrice: 680,
+    stopLossSpot: 678.5,
+    target1Spot: 683.0,
+    target2Spot: 686.0,
+    callWall: 688,
+    putWall: 672,
+    zeroGamma: 679,
+    flowSnapshot: { ...strongFlow, pecletNumber: 0.65, impulsePeclet: 0.65 },
+    regimeClassification: chopRegime,
+    priors,
+  });
+  assert.equal(chopBlocked.passesGate, false);
+  assert.ok(chopBlocked.rejectionReason?.startsWith("REGIME_VETO:"));
+
+  // 2. signalScoring: entryLag <= 15m and Live-Wall Zero-Gamma guard
+  const zgBarTs = Math.floor(Date.parse("2026-11-30T15:15:00Z") / 1000); // 10:15 AM ET
+  const zgCandle = {
+    open: 679.4,
+    high: 680.3,
+    low: 679.3,
+    close: 680.1,
+    sma34: 679.0,
+    timestamp: zgBarTs,
+    prevLow: 679.2,
+    prevHigh: 679.8,
+    sessionOpen: 679.5,
+    flowSnapshot: { ...strongFlow, timestamp: zgBarTs, spot: 680.1, flowVwap: 679.3, lower1Sigma: 674.0, lower1s: 674.0, atr5m: 1.1 },
+  };
+  const makeZgEval = (overrides: { hasLiveStructuralWalls?: boolean; entryLagMins?: number }) =>
+    evaluateBtoCandidateSetup({
+      normalizedTicker: "SPY",
+      spotPrice: 680.1,
+      prevSpotPrice: 679.2,
+      params: {
+        ticker: "SPY",
+        spotPrice: 680.1,
+        callWall: 690,
+        putWall: 672,
+        zeroGamma: 679.3,
+        netGex: -10,
+        dailyExpectedMove: { low: 672, high: 690 },
+        hasLiveStructuralWalls: overrides.hasLiveStructuralWalls,
+        entryLagMins: overrides.entryLagMins,
+      },
+      store: {
+        date: "2026-11-30",
+        activePositions: {},
+        closedPositions: [],
+        alerts: [],
+        prevSpotPrices: { SPY: 679.2 },
+      },
+      latest5mCandle: zgCandle,
+      divergence5m: "NO",
+      divergence30m: "NO",
+      etTotalMinutes: 615,
+      nowTs: zgBarTs,
+      sessionDate: "2026-11-30",
+      isPhase2ReclaimWindow: false,
+      sameTickerClosedCount: 0,
+    });
+
+  const liveFreshZg = makeZgEval({ hasLiveStructuralWalls: true, entryLagMins: 10 });
+  assert.ok(liveFreshZg.candidateBto, "Fresh live-wall Zero-Gamma Flip (lag=10m) must be admitted");
+  assert.match(liveFreshZg.candidateBto!.setupName, /Zero-Gamma/i);
+
+  const proxyZgBlocked = makeZgEval({ hasLiveStructuralWalls: false, entryLagMins: 5 });
+  assert.equal(proxyZgBlocked.candidateBto, null, "Proxy-wall Zero-Gamma Flip must be disabled");
+
+  const staleLagBlocked = makeZgEval({ hasLiveStructuralWalls: true, entryLagMins: 20 });
+  assert.equal(staleLagBlocked.candidateBto, null, "BTO with entryLag > 15m must be rejected");
+
+  // 3. contractRouter: 1.25xATR toll clearance >= 0.30 & scoped low-delta (<0.22) glass-jaw veto (>0.48)
+  const lowToll = evaluateContractTollClearance({
+    absDelta: 0.25,
+    atr5m: 0.5, // 0.25 * 1.25 * 0.5 = 0.156; minus spread 0.02 & theta -> ~0.16 < 0.30
+    bid: 0.78,
+    ask: 0.80,
+    dailyTheta: -0.15,
+  });
+  assert.equal(lowToll.allowed, false);
+  assert.equal(lowToll.rejectionReason, "TOLL_CLEARANCE_BELOW_MIN");
+
+  const lowDeltaGlassJaw = evaluateContractTollClearance({
+    absDelta: 0.20, // < 0.22
+    atr5m: 2.0, // 0.20 * 1.25 * 2.0 = 0.50; (0.50 - 0.02 - 0.01) / 0.70 = 0.67 > 0.48
+    bid: 0.68,
+    ask: 0.70,
+    dailyTheta: -0.25,
+  });
+  assert.equal(lowDeltaGlassJaw.allowed, false);
+  assert.equal(lowDeltaGlassJaw.rejectionReason, "LOW_DELTA_GLASS_JAW");
+
+  const highDeltaAllowedAbove48 = evaluateContractTollClearance({
+    absDelta: 0.26, // >= 0.22 -> NOT vetoed by low-delta glass-jaw cap
+    atr5m: 1.8, // 0.26 * 1.25 * 1.8 = 0.585 -> tollRatio ~ 0.62
+    bid: 0.88,
+    ask: 0.90,
+    dailyTheta: -0.25,
+  });
+  assert.equal(highDeltaAllowedAbove48.allowed, true);
+  assert.ok(highDeltaAllowedAbove48.tollRatio15 > 0.48);
+
+  // 4. profitRatchet: intrabar +28%->+12% profit lock and +50% fixed TP harvest (TP50)
+  const lock28 = evaluateOptionProfitRatchet({
+    isCall: true,
+    prevPeakOptionPnlPct: 30, // >= +28% -> +12% floor armed
+    adverseOptionPnlPct: 10, // breached +12% intrabar
+    closeOptionPnlPct: 40,
+    favorableOptionPnlPct: 55, // adverse tested FIRST -> must lock at +12%, NOT TP50
+    openOptionPnlPct: 22,
+    chi: 0.7,
+    netFluxJ: 1.5,
+    hasPostEntryBarElapsed: true,
+    fluxFlippedAgainst: false,
+  });
+  assert.equal(lock28.triggered, true);
+  assert.equal(lock28.armedTier, "PROFIT_LOCK_28");
+  assert.equal(lock28.fillPnlPct, 12);
+
+  const tp50 = evaluateOptionProfitRatchet({
+    isCall: true,
+    prevPeakOptionPnlPct: 30,
+    adverseOptionPnlPct: 18, // survived +12% lock
+    closeOptionPnlPct: 36,
+    favorableOptionPnlPct: 54, // hit >= +50% intrabar -> TP50 harvest at Bid
+    openOptionPnlPct: 25,
+    chi: 0.7,
+    netFluxJ: 1.5,
+    hasPostEntryBarElapsed: true,
+    fluxFlippedAgainst: false,
+  });
+  assert.equal(tp50.triggered, true);
+  assert.match(tp50.reason ?? "", /FIXED TP1 HARVEST \(\+50%\)/);
+  assert.equal(tp50.fillPnlPct, 50);
+
+  // 5. evaluateOptionRiskStop & bracketStateMachine: -45% hard stop intact + 25m failed-impulse exit (-15% if peak < 20%)
+  const hard45 = evaluateOptionRiskStop({
+    entryPrice: 0.8,
+    currentPrice: 0.44,
+    heldMinutes: 5,
+    peakPnlPct: 0,
+  });
+  assert.equal(hard45.triggered, true);
+  assert.equal(hard45.reason, "OPTION_HARD_STOP_45");
+
+  const earlyStall25 = evaluateOptionRiskStop({
+    entryPrice: 0.8,
+    currentPrice: 0.68, // -15%
+    heldMinutes: 25,
+    peakPnlPct: 14, // < 20%
+  });
+  assert.equal(earlyStall25.triggered, true);
+  assert.equal(earlyStall25.reason, "OPTION_STALL_STOP_25");
+  assert.equal(earlyStall25.activeStopLossPct, 15);
+
+  const sparedAbove20Peak = evaluateOptionRiskStop({
+    entryPrice: 0.8,
+    currentPrice: 0.66, // -17.5%
+    heldMinutes: 30,
+    peakPnlPct: 22, // >= 20% -> 25m failed-impulse exit stays inactive
+  });
+  assert.equal(sparedAbove20Peak.triggered, false);
+
+  // End-to-end bracketStateMachine check: 25m failed-impulse exit fires at Bid inside evaluateActivePositionStepA
+  const openTs = Math.floor(Date.parse("2026-11-30T15:00:00Z") / 1000);
+  const checkTs = openTs + 25 * 60;
+  const stallPos: OptionTradePosition = {
+    id: "SPY-CALL-STALL25-TEST",
+    ticker: "SPY",
+    contractType: "CALL",
+    contractLabel: "SPY 682C (0DTE)",
+    strike: 682,
+    expiration: "2026-11-30",
+    setupName: "Put Wall / King Node & Flux Extremity Reclaim [BTO CALL]",
+    status: "OPEN",
+    btoSpotPrice: 680,
+    btoOptionMid: 0.79,
+    btoOptionAsk: 0.80,
+    optionBid: 0.78,
+    optionAsk: 0.80,
+    contractsQty: 1,
+    remainingQty: 1,
+    totalOutlay: 80,
+    target1Spot: 683,
+    target2Spot: 686,
+    stopLossSpot: 677,
+    openedAt: "10:00 AM",
+    openedTs: openTs,
+    peakOptionPnlPct: 10,
+    entryIv: 0.16,
+  };
+  const stallStore = loadTradeStore("2026-11-30");
+  stallStore.date = "2026-11-30";
+  stallStore.activePositions = { SPY: stallPos };
+  const emitted: import("../execution/types").TradeLifecycleAlert[] = [];
+  const afterStall = evaluateActivePositionStepA({
+    activePos: stallPos,
+    normalizedTicker: "SPY",
+    positionKey: "SPY",
+    isSpxw: false,
+    spotPrice: 679.6,
+    putWall: 674,
+    callWall: 688,
+    zeroGamma: 679,
+    latest5mCandle: {
+      open: 679.8,
+      high: 679.9,
+      low: 679.5,
+      close: 679.6,
+      sma34: 679.2,
+      timestamp: checkTs,
+    },
+    divergence5m: "NO",
+    contracts: [
+      {
+        symbol: "SPY261130C00682000",
+        strike: 682,
+        expiration: "2026-11-30",
+        optionType: "C",
+        bid: 0.66, // -17.5% <= -15%
+        ask: 0.68,
+        last: 0.67,
+        volume: 5000,
+        openInterest: 5000,
+        iv: 0.16,
+        delta: 0.28,
+        gamma: 0.05,
+        vega: 0.05,
+        percentChange: -17.5,
+        quoteSource: "TRADIER_LIVE",
+      },
+    ],
+    dataSource: "TRADIER_LIVE",
+    nowTs: checkTs,
+    timeStr: "10:25 AM",
+    etHours: 10,
+    etMinutes: 25,
+    etTotalMinutes: 625,
+    sessionDate: "2026-11-30",
+    isHistoricalBackfill: true,
+    store: stallStore,
+    emittedAlerts: emitted,
+  });
+  assert.equal(afterStall, null, "25m failed-impulse exit must close stalled position at Bid");
+  assert.equal(emitted.length, 1);
+  assert.match(emitted[0].reason, /EARLY FAILED-IMPULSE EXIT \(25M <20% MFE <=-15%\)/);
 });

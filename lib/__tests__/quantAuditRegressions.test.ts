@@ -334,9 +334,9 @@ test("Agentic Supervisor attribution updates setupStats & computes local MTF div
 // ============================================================================
 
 test("Profit Ratchet: strict pessimistic intrabar ordering tests standing floor BEFORE raising peak", () => {
-  // Entering bar t, prior peak was +35% -> standing floor is +2% BE.
+  // Entering bar t, prior peak was +35% -> standing floor is +12% Profit Lock (+28% -> +12%).
   // Bar t drops to -10% adverse AND spikes to +80% favorable.
-  // Pessimistic causal ordering MUST stop at +2% BE and MUST NOT raise peak to +80%.
+  // Pessimistic causal ordering MUST stop at +12% lock and MUST NOT raise peak to +80% or fire TP50.
   const evalRes = evaluateOptionProfitRatchet({
     isCall: true,
     prevPeakOptionPnlPct: 35,
@@ -351,9 +351,9 @@ test("Profit Ratchet: strict pessimistic intrabar ordering tests standing floor 
   });
 
   assert.equal(evalRes.triggered, true);
-  assert.equal(evalRes.armedTier, "BREAKEVEN_30");
-  assert.equal(evalRes.armedFloorPct, 2);
-  assert.equal(evalRes.fillPnlPct, 2);
+  assert.equal(evalRes.armedTier, "PROFIT_LOCK_28");
+  assert.equal(evalRes.armedFloorPct, 12);
+  assert.equal(evalRes.fillPnlPct, 12);
   assert.equal(
     evalRes.nextPeakOptionPnlPct,
     35,
@@ -361,14 +361,14 @@ test("Profit Ratchet: strict pessimistic intrabar ordering tests standing floor 
   );
 });
 
-test("Profit Ratchet: progressive tiers (+30->+2%, +60->+25%, +100->max(+55%, peak-25%/35%)) & SPY +213.64% lock", () => {
+test("Profit Ratchet: progressive tiers (+28->+12%, +60->+25%, +100->max(+55%, peak-25%/35%)) & SPY +213.64% lock", () => {
   assert.deepEqual(
-    resolveRatchetFloorForPeak({ peakOptionPnlPct: 29.9, isCall: true, chi: 0.7, netFluxJ: 1 }),
+    resolveRatchetFloorForPeak({ peakOptionPnlPct: 27.9, isCall: true, chi: 0.7, netFluxJ: 1 }),
     { tier: "NONE", floorPct: null }
   );
   assert.deepEqual(
-    resolveRatchetFloorForPeak({ peakOptionPnlPct: 30, isCall: true, chi: 0.7, netFluxJ: 1 }),
-    { tier: "BREAKEVEN_30", floorPct: 2 }
+    resolveRatchetFloorForPeak({ peakOptionPnlPct: 28, isCall: true, chi: 0.7, netFluxJ: 1 }),
+    { tier: "PROFIT_LOCK_28", floorPct: 12 }
   );
   assert.deepEqual(
     resolveRatchetFloorForPeak({ peakOptionPnlPct: 60, isCall: true, chi: 0.7, netFluxJ: 1 }),
@@ -427,8 +427,8 @@ test("Profit Ratchet: progressive tiers (+30->+2%, +60->+25%, +100->max(+55%, pe
   );
 });
 
-test("Profit Ratchet: FLUX_FLIP_MFE_HARVEST fires once peak >= +50% and netFluxJ flips on confirmed 5m bar", () => {
-  // Below +50% peak -> must NOT fire flux-flip harvest
+test("Profit Ratchet: TP50 intrabar harvest fires at +50% and FLUX_FLIP_MFE_HARVEST fires when fixedTpHarvestPct=null", () => {
+  // Below +50% peak & above +12% lock -> must NOT fire
   const below50 = evaluateOptionProfitRatchet({
     isCall: true,
     prevPeakOptionPnlPct: 42,
@@ -442,7 +442,24 @@ test("Profit Ratchet: FLUX_FLIP_MFE_HARVEST fires once peak >= +50% and netFluxJ
   });
   assert.equal(below50.triggered, false);
 
-  // Peak >= +50% & confirmed 5m bar flux flip -> exits cleanly at bar close
+  // Default fixedTpHarvestPct=+50% -> harvests TP50 intrabar at Bid
+  const tp50Harvest = evaluateOptionProfitRatchet({
+    isCall: true,
+    prevPeakOptionPnlPct: 42,
+    adverseOptionPnlPct: 28,
+    closeOptionPnlPct: 41.5,
+    favorableOptionPnlPct: 56,
+    openOptionPnlPct: 35,
+    chi: 0.44,
+    netFluxJ: -0.6,
+    hasPostEntryBarElapsed: true,
+    fluxFlippedAgainst: true,
+  });
+  assert.equal(tp50Harvest.triggered, true);
+  assert.equal(tp50Harvest.reason, "INTRABAR FIXED TP1 HARVEST (+50%)");
+  assert.equal(tp50Harvest.fillPnlPct, 50);
+
+  // With fixedTpHarvestPct: null & peak >= +50% + flux flip -> FLUX_FLIP_MFE_HARVEST exits cleanly at bar close
   const harvest = evaluateOptionProfitRatchet({
     isCall: true,
     prevPeakOptionPnlPct: 54,
@@ -453,6 +470,7 @@ test("Profit Ratchet: FLUX_FLIP_MFE_HARVEST fires once peak >= +50% and netFluxJ
     netFluxJ: -0.6,
     hasPostEntryBarElapsed: true,
     fluxFlippedAgainst: true,
+    fixedTpHarvestPct: null,
   });
   assert.equal(harvest.triggered, true);
   assert.equal(harvest.reason, "FLUX_FLIP_MFE_HARVEST");
@@ -709,7 +727,7 @@ test("Broker Seam: reconcileLedgerVsBrokerPositions flags missing, phantom, and 
 // 6. 2026-11-19 TREND-HOLD RATCHET, 15M OPENING SHIELD & SHAKEOUT RECOVERY
 // ============================================================================
 
-test("2026-11-19 Trend-Hold Ratchet: 9:41 AM intra-bar bounce (+8.5% after +54.9% peak) under Flow VWAP in neg-gamma does NOT exit", () => {
+test("2026-11-19 Profit Lock Ratchet: +54.9% peak arms +28%->+12% floor and locks +12% intrabar on pullback to +8.5%", () => {
   const res = evaluateOptionProfitRatchet({
     isCall: false,
     prevPeakOptionPnlPct: 54.88,
@@ -724,11 +742,12 @@ test("2026-11-19 Trend-Hold Ratchet: 9:41 AM intra-bar bounce (+8.5% after +54.9
     isAlignedTrendRegime: true,
     heldMinutes: 6,
     onFavorableSideOfVwap: true,
-    evaluateOnCloseOnly: true,
+    evaluateOnCloseOnly: false,
   });
 
-  assert.equal(res.triggered, false, "Aligned negative-gamma trend runner must NOT trigger +30%->BE ratchet at 9:41 AM");
-  assert.equal(res.armedTier, "NONE");
+  assert.equal(res.triggered, true, "Intrabar Bid ratchet must protect +12% floor after +54.9% peak");
+  assert.equal(res.armedTier, "PROFIT_LOCK_28");
+  assert.equal(res.fillPnlPct, 12);
 });
 
 test("Profit Ratchet: Chop/Counter-Trend regime (isAlignedTrendRegime=false) still locks profit on confirmed 5m close after +60% MFE", () => {
@@ -869,7 +888,7 @@ test("2026-11-27 SPY 728C: Friday->Monday weekend expiration counts 1 trading se
   );
 });
 
-test("2026-11-27 SPY 728C: Opening/Structure shield keeps winning-direction CALL OPEN at 10:45 AM (-2.44% scratch after +60.98% convexity spike)", () => {
+test("2026-11-27 SPY 728C: Intrabar Bid +60%->+25% Profit Lock protects +60.98% peak from round-tripping to -2.44%", () => {
   const openedTs = Math.floor(Date.parse("2026-11-27T15:35:00Z") / 1000); // 10:35 AM ET
   const evalTs = openedTs + 600; // 10:45 AM ET (heldMinutes = 10)
 
@@ -879,7 +898,7 @@ test("2026-11-27 SPY 728C: Opening/Structure shield keeps winning-direction CALL
     adverseOptionPnlPct: -2.44,
     closeOptionPnlPct: -2.44,
     favorableOptionPnlPct: 12.2,
-    openOptionPnlPct: 5.0,
+    openOptionPnlPct: 28.0,
     chi: 0.7096,
     netFluxJ: 1.4,
     hasPostEntryBarElapsed: true,
@@ -887,15 +906,17 @@ test("2026-11-27 SPY 728C: Opening/Structure shield keeps winning-direction CALL
     isAlignedTrendRegime: true,
     heldMinutes: 10,
     onFavorableSideOfVwap: true,
-    evaluateOnCloseOnly: true,
+    evaluateOnCloseOnly: false,
     prevPeakSpotMfePct: 0.1875,
     peakSpotMfePct: 0.1875,
   });
   assert.equal(
     ratchetOnly.triggered,
-    false,
-    "Sub-0.25% spot MFE convexity spike + <15m aligned trend above Flow VWAP must NOT lock out a -2.44% scratch"
+    true,
+    "Intrabar Bid profit lock must protect +25% floor instead of letting +60.98% round-trip to -2.44%"
   );
+  assert.equal(ratchetOnly.armedTier, "PROFIT_LOCK_60");
+  assert.equal(ratchetOnly.fillPnlPct, 25);
 
   const activePos: OptionTradePosition = {
     id: "SPY-CALL-1795793700",
@@ -1016,9 +1037,9 @@ test("2026-11-27 SPY 728C: Opening/Structure shield keeps winning-direction CALL
     emittedAlerts,
   });
 
-  assert.ok(updated, "SPY 728C must stay OPEN through 10:45 AM scratch pullback above Flow VWAP");
-  assert.equal(updated.status, "OPEN");
-  assert.equal(store.closedPositions.length, 0);
+  assert.equal(updated, null, "SPY 728C must lock profit intrabar after +60.98% peak instead of round-tripping");
+  assert.equal(store.closedPositions.length, 1);
+  assert.match(store.closedPositions[0].exitReason ?? "", /PROFIT LOCK/);
 });
 
 test("2026-11-27 SPY 728C: -2.44% ratchet scratch unlocks same-direction CALL continuation after >= 15m even with overhead zeroGamma", () => {
