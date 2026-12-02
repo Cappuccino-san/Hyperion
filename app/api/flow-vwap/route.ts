@@ -9,11 +9,14 @@ import {
   deriveTacticalStructuralLevels,
   globalContractsCache,
   NormalizedOptionContract,
-  parseOccSymbol,
 } from "@/lib/optionsExposure";
 import { isMarketOpen } from "@/lib/marketDataService";
 import { fetchLiveTickQuote } from "@/lib/liveTick";
-import { fetchCboeDelayedChain } from "@/lib/cboeClient";
+import {
+  fetchCboeDelayedChain,
+  normalizeCboeChainContracts,
+} from "@/lib/cboeClient";
+import { fetchYahooChartJson } from "@/lib/yahooFinanceClient";
 import {
   etMinutesOfDay,
   getSessionBoundsEt,
@@ -56,12 +59,6 @@ interface RawBar {
   volume: number;
 }
 
-const YAHOO_BROWSER_HEADERS: Record<string, string> = {
-  Accept: "application/json",
-  "User-Agent":
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-};
-
 /**
  * Fetches intraday session candles from Yahoo Finance (query1 -> query2 failover)
  * and appends/updates the active forming bar through the current ET minute during RTH.
@@ -70,44 +67,18 @@ async function fetchIntradayCandles(
   ticker: string,
   timeframe = "5m"
 ): Promise<RawBar[]> {
-  const yahooSymbol =
-    ticker === "SPX" || ticker === "SPXW"
-      ? "^GSPC"
-      : ticker === "NDX" || ticker === "NDXP"
-      ? "^NDX"
-      : ticker;
-
   const interval = timeframe === "1m" ? "1m" : "5m";
   const range = timeframe === "1m" ? "1d" : "2d";
   const bucketSec = interval === "1m" ? 60 : 300;
 
   try {
-    let json: any = null;
-    for (const host of ["query1.finance.yahoo.com", "query2.finance.yahoo.com"]) {
-      const url = `https://${host}/v8/finance/chart/${encodeURIComponent(
-        yahooSymbol
-      )}?interval=${interval}&range=${range}&includePrePost=true`;
-      try {
-        const res = await fetch(url, {
-          headers: YAHOO_BROWSER_HEADERS,
-          cache: "no-store",
-          signal: AbortSignal.timeout(5500),
-        });
-        if (!res.ok) {
-          console.warn(`[flow-vwap API] ${host} ${yahooSymbol} ${interval} returned HTTP ${res.status}`);
-          continue;
-        }
-        json = await res.json();
-        if (json?.chart?.result?.[0]) break;
-      } catch (err) {
-        console.warn(
-          `[flow-vwap API] ${host} ${yahooSymbol} ${interval} fetch error:`,
-          err instanceof Error ? err.message : String(err)
-        );
-      }
-    }
-
-    const result = json?.chart?.result?.[0];
+    const { result } = await fetchYahooChartJson(ticker, {
+      interval,
+      range,
+      includePrePost: true,
+      timeoutMs: 5500,
+      logTag: "flow-vwap API",
+    });
     if (!result) return [];
     const timestamps: number[] = result?.timestamp ?? [];
     const quote = result?.indicators?.quote?.[0] ?? {};
@@ -212,34 +183,7 @@ async function getOrFetchOptionContracts(
     });
     const data = cboeResult.data;
     if (data && Array.isArray(data.options)) {
-      const contracts: NormalizedOptionContract[] = [];
-      for (const raw of data.options) {
-        const occSymbol = String(raw.option ?? "");
-        const parsed = parseOccSymbol(occSymbol);
-        if (!parsed) continue;
-
-        const openInterest = Number(raw.open_interest ?? 0);
-        const volume = Number(raw.volume ?? 0);
-        if (openInterest <= 0 && volume <= 0) continue;
-
-        contracts.push({
-          symbol: occSymbol,
-          expiration: parsed.expiration,
-          optionType: parsed.optionType,
-          strike: parsed.strike,
-          openInterest,
-          volume,
-          iv: Number(raw.iv ?? 0.2),
-          delta: Number(raw.delta ?? 0),
-          gamma: Number(raw.gamma ?? 0),
-          vega: Number(raw.vega ?? 0),
-          percentChange: Number(raw.percent_change ?? 0),
-          bid: Number(raw.bid ?? 0),
-          ask: Number(raw.ask ?? 0),
-          last: Number(raw.last_trade_price ?? 0),
-          quoteSource: "DELAYED_CBOE",
-        });
-      }
+      const contracts = normalizeCboeChainContracts(data, { defaultIv: 0.2 });
 
       if (contracts.length > 0) {
         const cboeRefSpot = Number(data.current_price ?? data.close ?? 0);

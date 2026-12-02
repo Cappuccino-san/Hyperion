@@ -9,7 +9,11 @@ import {
   resolveEffectiveOpenInterest,
 } from "@/lib/optionsExposure";
 import { fetchLiveTickQuote, LiveTickResponse } from "@/lib/liveTick";
-import { fetchCboeDelayedChain } from "@/lib/cboeClient";
+import { fetchCboeDelayedChain, mapTickerToCboeSymbol } from "@/lib/cboeClient";
+import {
+  fetchYahooChartJson,
+  mapTickerToYahooSymbol,
+} from "@/lib/yahooFinanceClient";
 import { isMarketOpen } from "@/lib/marketDataService";
 import { getSessionBoundsEt, getTodayEt } from "@/lib/gaiaSessionGuards";
 import { reanchorDelayedContractsToSpot } from "@/lib/execution/optionPricing";
@@ -152,17 +156,11 @@ const DIVERGENCE_SUPPORTED_TICKERS = new Set([
 ]);
 
 function mapYahooSymbol(ticker: string): string {
-  if (ticker === "SPX" || ticker === "SPXW") return "^GSPC";
-  if (ticker === "NDX" || ticker === "NDXP") return "^NDX";
-  if (ticker === "VIX") return "^VIX";
-  return ticker;
+  return mapTickerToYahooSymbol(ticker);
 }
 
 function mapCboeSymbol(ticker: string): string {
-  if (ticker === "SPX" || ticker === "SPXW") return "_SPX";
-  if (ticker === "NDX" || ticker === "NDXP") return "_NDX";
-  if (ticker === "VIX") return "_VIX";
-  return ticker;
+  return mapTickerToCboeSymbol(ticker);
 }
 
 const GAIA_ET_DATE_FMT = new Intl.DateTimeFormat("en-US", {
@@ -225,12 +223,6 @@ function formatBookLabel(isoDate: string): string {
   return `book ${monthDay}, 4:00 PM ET`;
 }
 
-const YAHOO_GAIA_HEADERS: Record<string, string> = {
-  Accept: "application/json",
-  "User-Agent":
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-};
-
 const mtfSeriesCache = new BoundedMap<string, { tsMs: number; bars: RawYahooBar[] }>(128);
 
 async function fetchYahooSeries(
@@ -241,49 +233,21 @@ async function fetchYahooSeries(
   startHour: number = 0,
   signal?: AbortSignal
 ): Promise<RawYahooBar[]> {
-  let json: any = null;
-  let lastStatus = 0;
-  let lastErrMsg = "";
+  const { result, lastStatus, lastError } = await fetchYahooChartJson(yahooSymbol, {
+    interval,
+    range,
+    includePrePost,
+    signal,
+    logTag: "/api/gaia",
+  });
 
-  for (const host of ["query1.finance.yahoo.com", "query2.finance.yahoo.com"]) {
-    if (signal?.aborted) break;
-    const url = `https://${host}/v8/finance/chart/${encodeURIComponent(
-      yahooSymbol
-    )}?interval=${interval}&range=${range}&includePrePost=${includePrePost}`;
-
-    try {
-      const res = await fetch(url, {
-        headers: YAHOO_GAIA_HEADERS,
-        cache: "no-store",
-        signal,
-      });
-
-      if (!res.ok) {
-        lastStatus = res.status;
-        console.warn(`[/api/gaia] Yahoo ${host} ${yahooSymbol} ${interval} HTTP ${res.status}`);
-        continue;
-      }
-
-      json = await res.json();
-      if (json?.chart?.result?.[0]) {
-        break;
-      }
-    } catch (err) {
-      lastErrMsg = err instanceof Error ? err.message : String(err);
-      if (signal?.aborted) throw err;
-      console.warn(`[/api/gaia] Yahoo ${host} ${yahooSymbol} ${interval} fetch error: ${lastErrMsg}`);
-    }
-  }
-
-  if (!json?.chart?.result?.[0]) {
+  if (!result) {
     throw new Error(
       lastStatus > 0
         ? `Yahoo Finance ${interval} HTTP ${lastStatus}`
-        : `Yahoo Finance ${interval} unavailable (${lastErrMsg || "empty response"})`
+        : `Yahoo Finance ${interval} unavailable (${lastError || "empty response"})`
     );
   }
-
-  const result = json?.chart?.result?.[0];
   const timestamps: number[] = result?.timestamp ?? [];
   const quote = result?.indicators?.quote?.[0] ?? {};
   const opens: (number | null)[] = quote.open ?? [];

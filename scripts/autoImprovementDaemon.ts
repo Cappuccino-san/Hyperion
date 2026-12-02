@@ -12,6 +12,13 @@
 import fs from "fs";
 import path from "path";
 import { execSync } from "child_process";
+import { getEtClockParts } from "../lib/gaiaSessionGuards";
+import {
+  INTRADAY_RETENTION_DAYS,
+  TRADE_LEDGER_RETENTION_DAYS,
+  getPersistenceCacheDir,
+  pruneExpiredCacheFiles,
+} from "../lib/persistenceStore";
 
 interface AuditFinding {
   severity: "CRITICAL" | "WARNING" | "INFO";
@@ -75,14 +82,17 @@ function auditEngineInvariants() {
   }
 
   // Audit active session caches for Single-Slot Automaton invariants
-  const cacheDir = path.resolve(".cache");
+  const cacheDir = getPersistenceCacheDir();
   if (fs.existsSync(cacheDir)) {
     const files = fs.readdirSync(cacheDir).filter((f) => f.startsWith("active-trades-") && f.endsWith(".json"));
     for (const f of files) {
       try {
         const fullPath = path.join(cacheDir, f);
         const data = JSON.parse(fs.readFileSync(fullPath, "utf-8"));
-        const activeCount = Object.keys(data.activePositions || {}).length;
+        const openEntries = Object.entries(data.activePositions || {}).filter(
+          ([, pos]: [string, any]) => Boolean(pos && pos.status !== "CLOSED")
+        );
+        const activeCount = openEntries.length;
         const closedCount = Array.isArray(data.closedPositions) ? data.closedPositions.length : 0;
 
         // Mutual exclusion & Single-slot check
@@ -91,14 +101,16 @@ function auditEngineInvariants() {
             severity: "CRITICAL",
             category: "INVARIANTS",
             title: `Single-Slot Invariant Violation in ${f}`,
-            description: `activePositions has ${activeCount} concurrent entries (maximum allowed is 1).`,
+            description: `activePositions has ${activeCount} concurrent open entries (maximum allowed is 1).`,
             recommendation: "Ensure single-slot automaton prevents more than 1 concurrent open trade.",
           });
         }
 
         if (activeCount > 0 && closedCount > 0) {
-          for (const key of Object.keys(data.activePositions)) {
-            const match = data.closedPositions.some((cp: any) => cp.id === key);
+          for (const [key, pos] of openEntries as [string, any][]) {
+            const match = data.closedPositions.some(
+              (cp: any) => cp.id === key || (pos?.id && cp.id === pos.id)
+            );
             if (match) {
               FINDINGS.push({
                 severity: "CRITICAL",
@@ -124,62 +136,30 @@ function auditEngineInvariants() {
 }
 
 // =============================================================================
-// 2. CACHE PRUNING & STORAGE RETENTION POLICY (7 DAYS TRADES, 3 DAYS INTRADAY)
+// 2. CACHE PRUNING & STORAGE RETENTION POLICY (14 DAYS TRADES, 7 DAYS INTRADAY)
 // =============================================================================
 function auditAndPruneCache() {
-  log("Step 2: Checking Cache Retention & Storage Bounds (7d active-trades / 3d intraday)...");
-  const cacheDir = path.resolve(".cache");
+  log(
+    `Step 2: Checking Cache Retention & Storage Bounds (${TRADE_LEDGER_RETENTION_DAYS}d active-trades / ${INTRADAY_RETENTION_DAYS}d intraday)...`
+  );
+  const cacheDir = getPersistenceCacheDir();
   if (!fs.existsSync(cacheDir)) return;
 
-  const nowMs = Date.now();
-  const TRADES_RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7-day rolling trade retention for /recap
-  const INTRADAY_RETENTION_MS = 3 * 24 * 60 * 60 * 1000; // 3 days (72h) for intraday snapshots
-  const files = fs.readdirSync(cacheDir);
-
-  let prunedCount = 0;
-  for (const f of files) {
-    // Strictly preserve durable append-only dealer-flow tape directory
-    if (f === "dealer-flow-tape" || f.includes(".json.tmp.")) continue;
-    const fullPath = path.join(cacheDir, f);
-    let stat: fs.Stats;
-    try {
-      stat = fs.statSync(fullPath);
-    } catch {
-      continue;
-    }
-    if (stat.isDirectory()) continue;
-    const ageMs = nowMs - stat.mtimeMs;
-
-    // Prune active-trades (>7 days) or intraday JSON (>3 days)
-    const isExpiredTrade =
-      f.startsWith("active-trades-") && f.endsWith(".json") && ageMs > TRADES_RETENTION_MS;
-    const isExpiredIntraday =
-      f.startsWith("intraday-") && f.endsWith(".json") && ageMs > INTRADAY_RETENTION_MS;
-    if (isExpiredTrade || isExpiredIntraday) {
-      try {
-        fs.unlinkSync(fullPath);
-        prunedCount++;
-        log(`  [PRUNED] Removed expired cache file: ${f}`);
-      } catch (err: any) {
-        FINDINGS.push({
-          severity: "WARNING",
-          category: "CACHE",
-          title: `Failed to Prune Expired Cache: ${f}`,
-          description: err.message,
-          recommendation: "Ensure write permissions are available on the .cache directory.",
-        });
-      }
-    }
+  const { prunedFiles } = pruneExpiredCacheFiles(cacheDir);
+  for (const f of prunedFiles) {
+    log(`  [PRUNED] Removed expired cache file: ${f}`);
   }
 
-  if (prunedCount === 0) {
-    log("  [PASS] Cache storage within 7-day trade / 3-day intraday retention policy.");
+  if (prunedFiles.length === 0) {
+    log(
+      `  [PASS] Cache storage within ${TRADE_LEDGER_RETENTION_DAYS}-day trade / ${INTRADAY_RETENTION_DAYS}-day intraday retention policy.`
+    );
   } else {
     FINDINGS.push({
       severity: "INFO",
       category: "CACHE",
-      title: `Pruned ${prunedCount} Expired Cache Files`,
-      description: `Automatically cleaned up ${prunedCount} cache files outside the 7-day trade / 3-day intraday window.`,
+      title: `Pruned ${prunedFiles.length} Expired Cache Files`,
+      description: `Automatically cleaned up ${prunedFiles.length} cache files outside the ${TRADE_LEDGER_RETENTION_DAYS}-day trade / ${INTRADAY_RETENTION_DAYS}-day intraday window.`,
       recommendation: "Retention policy successfully maintained.",
     });
   }
@@ -299,7 +279,7 @@ function writeAuditRecommendations() {
   md += `## 3. Verified System Contracts\n\n`;
   md += `1. **Single-Slot Automaton:** FLAT -> ACTIVE -> LOCKED_FOR_DAY (and gated Phase-2 <= 2/day cap) verified.\n`;
   md += `2. **Capital Outlay Invariant:** Strict <= $100 capital ceiling holds across all scenario sweeps.\n`;
-  md += `3. **Cache Storage Bound:** 7-day rolling trade retention & 3-day intraday retention safely maintained in \`.cache/\`.\n`;
+  md += `3. **Cache Storage Bound:** ${TRADE_LEDGER_RETENTION_DAYS}-day rolling trade ledger & ${INTRADAY_RETENTION_DAYS}-day intraday retention safely maintained in \`HYPERION_CACHE_DIR\` / \`.cache/\`.\n`;
   md += `4. **Replay Firewall:** Replay & backfill runs silenced at network boundary (\`!isHistoricalBackfill\`).\n`;
   md += `5. **Zero-Push Compliance:** Recommendations documented for human review; no unauthorized git branches pushed.\n`;
   md += `6. **Full Suite & 10-Day Backtest:** \`npx tsc --noEmit\`, \`npm test\`, and \`audit10DayBacktest.ts\` executed.\n`;
@@ -339,21 +319,8 @@ async function runAuditCycle() {
 }
 
 function getEtClock(): { dateEt: string; weekday: string; etMins: number } {
-  const now = new Date();
-  const dateEt = now.toLocaleDateString("en-CA", { timeZone: "America/New_York" });
-  const weekday = now.toLocaleDateString("en-US", {
-    timeZone: "America/New_York",
-    weekday: "short",
-  });
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/New_York",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).formatToParts(now);
-  const hour = Number(parts.find((p) => p.type === "hour")?.value ?? 0) % 24;
-  const minute = Number(parts.find((p) => p.type === "minute")?.value ?? 0);
-  return { dateEt, weekday, etMins: hour * 60 + minute };
+  const { etDate, weekday, etMins } = getEtClockParts();
+  return { dateEt: etDate, weekday, etMins };
 }
 
 async function main() {

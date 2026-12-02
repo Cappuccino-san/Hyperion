@@ -12,7 +12,7 @@ import {
 } from "@/lib/flowGammaVwap";
 import { getTodayEt, getSessionBoundsEt } from "@/lib/gaiaSessionGuards";
 import { fetchLiveTickQuote } from "@/lib/liveTick";
-import { fetchCboeDelayedChain } from "@/lib/cboeClient";
+import { fetchCboeDelayedChain, normalizeCboeChainContracts } from "@/lib/cboeClient";
 import { isMarketOpen } from "@/lib/marketDataService";
 import { computeLocalMtfDivergence } from "@/lib/divergenceDetector";
 import {
@@ -974,45 +974,9 @@ export async function fetchLiveCboeOptions(
     const rawOptions = data.options;
     if (!Array.isArray(rawOptions)) return fallbackFromCached();
 
-    const rawContracts: NormalizedOptionContract[] = [];
-    for (const raw of rawOptions) {
-      const occ = String(raw.option ?? "");
-      const match = occ.match(/^([A-Z0-9_]+?)(\d{2})(\d{2})(\d{2})([CP])(\d{8})$/);
-      if (!match) continue;
-
-      const [, occRoot, yy, mm, dd, typeChar, strikeRaw] = match;
-      if (/\d/.test(occRoot)) continue;
-      const expiration = `20${yy}-${mm}-${dd}`;
-      const strike = parseInt(strikeRaw, 10) / 1000;
-      if (!Number.isFinite(strike) || strike <= 0) continue;
-
-      const openInterest = Number(raw.open_interest ?? 0);
-      const volume = Number(raw.volume ?? 0);
-      const bid = Number(raw.bid ?? 0);
-      const ask = Number(raw.ask ?? 0);
-      const last = Number(raw.last_trade_price ?? 0);
-
-      if (bid <= 0 && ask <= 0 && last <= 0 && openInterest <= 0 && volume <= 0) continue;
-
-      rawContracts.push({
-        symbol: occ,
-        expiration,
-        optionType: typeChar as "C" | "P",
-        strike,
-        openInterest,
-        volume,
-        iv: Number(raw.iv ?? 0),
-        delta: Number(raw.delta ?? 0),
-        gamma: Number(raw.gamma ?? 0),
-        vega: Number(raw.vega ?? 0),
-        theta: typeof raw.theta === "number" ? raw.theta : undefined,
-        percentChange: Number(raw.percent_change ?? 0),
-        bid,
-        ask,
-        last,
-        quoteSource: "DELAYED_CBOE",
-      });
-    }
+    const rawContracts = normalizeCboeChainContracts(data, {
+      includeQuotedZeroActivity: true,
+    });
 
     const rawEntry: CachedRawChainEntry = {
       rawContracts,

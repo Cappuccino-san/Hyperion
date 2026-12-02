@@ -3,7 +3,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useDashboardStore } from "@/store/useDashboardStore";
-import { cn } from "@/lib/utils";
+import { buildAdminJsonHeaders, cn, resolveClientWebhookOverride } from "@/lib/utils";
 
 const MAIN = ["SPY", "QQQ", "SPXW", "NDXP", "IWM"];
 
@@ -190,6 +190,9 @@ export function RecapView() {
   const initialResolvedDayRef = useRef<string | null>(null);
   const setActiveView = useDashboardStore((state) => state.setActiveView);
   const setTicker = useDashboardStore((state) => state.setTicker);
+  const adminToken = useDashboardStore((state) => state.adminToken);
+  const setSetupModalOpen = useDashboardStore((state) => state.setSetupModalOpen);
+  const setToastMessage = useDashboardStore((state) => state.setToastMessage);
   const discordWebhookUrl = useDashboardStore((state) => state.discordConfig.webhookUrl);
 
   const openTickerInGaia = (symbol: string) => {
@@ -203,21 +206,31 @@ export function RecapView() {
     setPostingDiscord(true);
     setDiscordStatus(null);
     try {
-      const customUrl = discordWebhookUrl?.trim();
+      const customUrl = resolveClientWebhookOverride(discordWebhookUrl);
       const res = await fetch("/api/signals", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: buildAdminJsonHeaders(adminToken),
         body: JSON.stringify({
           action: "send_daily_recap",
           date: selectedDay || undefined,
           ...(customUrl ? { webhookUrl: customUrl } : {}),
         }),
       });
-      const json = await res.json();
-      if (res.ok && json?.success) {
+      const json = await res.json().catch(() => null);
+      if (res.status === 401 || res.status === 403) {
+        const msg =
+          json?.error ||
+          "Admin token required (HTTP 401/403) — enter your Operator Admin Token in Setup.";
+        setDiscordStatus({ ok: false, msg });
+        setToastMessage(msg);
+        setSetupModalOpen(true);
+      } else if (res.ok && json?.success) {
         setDiscordStatus({ ok: true, msg: json.message || "EOD Recap posted to Discord." });
       } else {
-        setDiscordStatus({ ok: false, msg: json?.error || "Failed to post EOD Recap." });
+        setDiscordStatus({
+          ok: false,
+          msg: json?.error || json?.reason || `Failed to post EOD Recap (HTTP ${res.status}).`,
+        });
       }
     } catch {
       setDiscordStatus({ ok: false, msg: "Network error posting EOD Recap." });

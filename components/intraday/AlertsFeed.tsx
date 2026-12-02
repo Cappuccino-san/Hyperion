@@ -2,6 +2,7 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import { useDashboardStore, getStaticTickerPreset } from "@/store/useDashboardStore";
+import { buildAdminJsonHeaders, resolveClientWebhookOverride } from "@/lib/utils";
 
 interface OptionTradePositionUI {
   id: string;
@@ -188,6 +189,8 @@ export function AlertsFeed() {
   const serverClosedTrades = useDashboardStore((state) => state.serverClosedTrades);
   const serverTradeAlerts = useDashboardStore((state) => state.serverTradeAlerts);
   const fetchServerTrades = useDashboardStore((state) => state.fetchServerTrades);
+  const adminToken = useDashboardStore((state) => state.adminToken);
+  const setToastMessage = useDashboardStore((state) => state.setToastMessage);
 
   const upperTicker = activeTicker.toUpperCase();
   const normalizedPosKey =
@@ -201,39 +204,61 @@ export function AlertsFeed() {
     (serverActivePositions?.[activeTicker] as OptionTradePositionUI) ??
     (serverActivePositions?.[normalizedPosKey] as OptionTradePositionUI) ??
     null;
-  const signalAlerts = (serverTradeAlerts || []) as {
-    id: string;
-    timestamp: string;
-    message: string;
-    ts?: number;
-    action?: "BUY_TO_OPEN" | "SELL_TO_CLOSE";
-    btoOptionAsk?: number;
-    optionAsk?: number;
-    btoOptionMid?: number | null;
-    closedOptionBid?: number | null;
-    optionBid?: number;
-    optionMid?: number | null;
-    exitQuoteSource?: string;
-  }[];
+  const signalAlerts = React.useMemo(
+    () =>
+      (serverTradeAlerts || []) as {
+        id: string;
+        timestamp: string;
+        message: string;
+        ts?: number;
+        action?: "BUY_TO_OPEN" | "SELL_TO_CLOSE";
+        btoOptionAsk?: number;
+        optionAsk?: number;
+        btoOptionMid?: number | null;
+        closedOptionBid?: number | null;
+        optionBid?: number;
+        optionMid?: number | null;
+        exitQuoteSource?: string;
+      }[],
+    [serverTradeAlerts]
+  );
   const closedCount = Array.isArray(serverClosedTrades) ? serverClosedTrades.length : 0;
   const [radarSending, setRadarSending] = useState(false);
 
   const handleSendRadar = async () => {
     try {
       setRadarSending(true);
-      const customUrl = discordConfig?.webhookUrl?.trim();
-      await fetch("/api/signals", {
+      const customUrl = resolveClientWebhookOverride(discordConfig?.webhookUrl);
+      const res = await fetch("/api/signals", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: buildAdminJsonHeaders(adminToken),
         body: JSON.stringify({
           action: "send_radar",
           ticker: activeTicker,
           ...(customUrl ? { webhookUrl: customUrl } : {}),
         }),
       });
+      const json = await res.json().catch(() => null);
+      if (res.status === 401 || res.status === 403) {
+        setSetupModalOpen(true);
+        setToastMessage(
+          json?.error ||
+            "Admin token required (HTTP 401/403) — enter your Operator Admin Token in Setup."
+        );
+        return;
+      }
+      if (res.ok && json?.success) {
+        setToastMessage(json.message || "Pre-trade radar dispatched to Discord.");
+      } else if (json?.suppressed) {
+        setToastMessage(json.reason || "Pre-trade radar suppressed (historical backfill).");
+      } else {
+        setToastMessage(
+          json?.error || `Failed to dispatch pre-trade radar (HTTP ${res.status}).`
+        );
+      }
       await fetchServerTrades(activeTicker);
     } catch {
-      // ignore
+      setToastMessage("Network error dispatching pre-trade radar.");
     } finally {
       setRadarSending(false);
     }

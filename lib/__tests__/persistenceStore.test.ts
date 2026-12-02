@@ -5,10 +5,14 @@ import os from "node:os";
 import path from "node:path";
 import {
   DurableKvAdapter,
+  INTRADAY_RETENTION_DAYS,
+  TRADE_LEDGER_RETENTION_DAYS,
   appendIntradaySnapshot,
   cloneDefaultAlphaPriors,
   createEmptySessionLedger,
+  getPersistenceCacheDir,
   hydratePersistenceOnBoot,
+  pruneExpiredCacheFiles,
   readAlphaPriors,
   readHistoricalSessions,
   readIntradayStoreSync,
@@ -195,4 +199,44 @@ test("hydratePersistenceOnBoot restores wiped .cache/ ledgers, intraday, policie
 
   const restoredPolicy = await readSupervisorPolicy("2026-11-13", "SPY");
   assert.equal(restoredPolicy?.regime, "NEG_GAMMA_TREND");
+});
+
+test("HYP-302: Canonical 14d trade / 7d intraday retention respects HYPERION_CACHE_DIR and preserves tape & lease files", () => {
+  assert.equal(TRADE_LEDGER_RETENTION_DAYS, 14);
+  assert.equal(INTRADAY_RETENTION_DAYS, 7);
+  assert.equal(getPersistenceCacheDir(), path.resolve(tempCacheDir));
+
+  // Fixed anchor date: 2026-12-01 12:00 ET
+  const anchorNow = new Date("2026-12-01T17:00:00Z");
+
+  // Trade ledger files: 10d old (2026-11-21) kept; 20d old (2026-11-11) pruned
+  const keptTrade = path.join(tempCacheDir, "active-trades-2026-11-21.json");
+  const expiredTrade = path.join(tempCacheDir, "active-trades-2026-11-11.json");
+  fs.writeFileSync(keptTrade, JSON.stringify(createEmptySessionLedger("2026-11-21")));
+  fs.writeFileSync(expiredTrade, JSON.stringify(createEmptySessionLedger("2026-11-11")));
+
+  // Intraday files: 5d old (2026-11-26) kept; 10d old (2026-11-21) pruned
+  const keptIntraday = path.join(tempCacheDir, "intraday-2026-11-26.json");
+  const expiredIntraday = path.join(tempCacheDir, "intraday-2026-11-21.json");
+  fs.writeFileSync(keptIntraday, JSON.stringify({ date: "2026-11-26", tickers: {} }));
+  fs.writeFileSync(expiredIntraday, JSON.stringify({ date: "2026-11-21", tickers: {} }));
+
+  // Protected archives & lease must NEVER be pruned
+  const tapeDir = path.join(tempCacheDir, "dealer-flow-tape");
+  fs.mkdirSync(tapeDir, { recursive: true });
+  const tapeFile = path.join(tapeDir, "tape-2026-01-02.jsonl");
+  fs.writeFileSync(tapeFile, "{\"ok\":true}\n");
+  const leaseFile = path.join(tempCacheDir, "execution-leader.lease.json");
+  fs.writeFileSync(leaseFile, JSON.stringify({ instanceId: "leader-1" }));
+
+  const { cacheDir, prunedFiles } = pruneExpiredCacheFiles(undefined, anchorNow);
+  assert.equal(cacheDir, path.resolve(tempCacheDir));
+  assert.ok(prunedFiles.includes("active-trades-2026-11-11.json"));
+  assert.ok(prunedFiles.includes("intraday-2026-11-21.json"));
+  assert.equal(fs.existsSync(keptTrade), true, "10-day-old trade ledger must be retained inside 14d window");
+  assert.equal(fs.existsSync(expiredTrade), false, "20-day-old trade ledger must be pruned");
+  assert.equal(fs.existsSync(keptIntraday), true, "5-day-old intraday snapshot must be retained inside 7d window");
+  assert.equal(fs.existsSync(expiredIntraday), false, "10-day-old intraday snapshot must be pruned");
+  assert.equal(fs.existsSync(tapeFile), true, "Append-only dealer-flow-tape must never be pruned");
+  assert.equal(fs.existsSync(leaseFile), true, "Execution lease file must never be pruned");
 });

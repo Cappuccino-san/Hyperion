@@ -1,4 +1,5 @@
 import { BoundedMap } from "@/lib/marketCache";
+import { parseOccSymbol, type NormalizedOptionContract } from "@/lib/optionsExposure";
 
 export interface CboeRawOptionRow {
   option?: string;
@@ -49,6 +50,63 @@ export function mapTickerToCboeSymbol(ticker: string): string {
   if (sym === "NDX" || sym === "NDXP") return "_NDX";
   if (sym === "VIX") return "_VIX";
   return sym;
+}
+
+/**
+ * Canonical CBOE delayed option chain normalizer.
+ * Uses `parseOccSymbol` (filtering adjusted digit-suffixed roots), preserves theta,
+ * and stamps `quoteSource: "DELAYED_CBOE"`.
+ */
+export function normalizeCboeChainContracts(
+  data: CboeDelayedChainData | null | undefined,
+  options?: {
+    defaultIv?: number;
+    includeQuotedZeroActivity?: boolean;
+  }
+): NormalizedOptionContract[] {
+  if (!data || !Array.isArray(data.options)) return [];
+  const defaultIv = options?.defaultIv ?? 0;
+  const includeQuotedZeroActivity = options?.includeQuotedZeroActivity ?? false;
+  const contracts: NormalizedOptionContract[] = [];
+
+  for (const raw of data.options) {
+    const occSymbol = String(raw.option ?? "");
+    const parsed = parseOccSymbol(occSymbol);
+    if (!parsed) continue;
+
+    const openInterest = Number(raw.open_interest ?? 0);
+    const volume = Number(raw.volume ?? 0);
+    const bid = Number(raw.bid ?? 0);
+    const ask = Number(raw.ask ?? 0);
+    const last = Number(raw.last_trade_price ?? raw.last ?? 0);
+
+    if (includeQuotedZeroActivity) {
+      if (bid <= 0 && ask <= 0 && last <= 0 && openInterest <= 0 && volume <= 0) continue;
+    } else if (openInterest <= 0 && volume <= 0) {
+      continue;
+    }
+
+    contracts.push({
+      symbol: occSymbol,
+      expiration: parsed.expiration,
+      optionType: parsed.optionType,
+      strike: parsed.strike,
+      openInterest,
+      volume,
+      iv: Number(raw.iv ?? defaultIv),
+      delta: Number(raw.delta ?? 0),
+      gamma: Number(raw.gamma ?? 0),
+      vega: Number(raw.vega ?? 0),
+      ...(typeof raw.theta === "number" ? { theta: raw.theta } : {}),
+      percentChange: Number(raw.percent_change ?? 0),
+      bid,
+      ask,
+      last,
+      quoteSource: "DELAYED_CBOE",
+    });
+  }
+
+  return contracts;
 }
 
 interface CboeGlobalCacheState {

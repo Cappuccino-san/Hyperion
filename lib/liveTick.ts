@@ -1,5 +1,6 @@
 import { BoundedMap, VALID_TICKER_REGEX } from "@/lib/marketCache";
 import { isMarketOpen } from "@/lib/marketDataService";
+import { fetchYahooChartJson } from "@/lib/yahooFinanceClient";
 
 export interface LiveTickResponse {
   ticker: string;
@@ -19,17 +20,11 @@ export interface LiveTickResponse {
 const TICK_CACHE = new BoundedMap<string, { data: LiveTickResponse; ts: number }>(128);
 const TICK_CACHE_TTL_MS = 1500; // 1.5s micro-coalescing so /api/options & /api/gaia share identical live ticks
 
-const YAHOO_SYMBOL_MAP: Record<string, string> = {
-  SPX: "^GSPC",
-  NDX: "^NDX",
-  VIX: "^VIX",
-  RUT: "^RUT",
-  DJI: "^DJI",
-};
-
 const CNBC_SYMBOL_MAP: Record<string, string> = {
   SPX: ".SPX",
+  SPXW: ".SPX",
   NDX: ".NDX",
+  NDXP: ".NDX",
   VIX: ".VIX",
   RUT: ".RUT",
   DJI: ".DJI",
@@ -84,7 +79,7 @@ async function fetchCnbcTick(ticker: string): Promise<LiveTickResponse> {
 }
 
 async function fetchRobinhoodTick(ticker: string): Promise<LiveTickResponse> {
-  if (["SPX", "NDX", "VIX", "RUT", "DJI"].includes(ticker)) {
+  if (["SPX", "SPXW", "NDX", "NDXP", "VIX", "RUT", "DJI"].includes(ticker)) {
     throw new Error("Index not on Robinhood quote endpoint");
   }
   const url = `https://api.robinhood.com/quotes/?symbols=${encodeURIComponent(ticker)}`;
@@ -134,19 +129,14 @@ async function fetchRobinhoodTick(ticker: string): Promise<LiveTickResponse> {
 }
 
 async function fetchYahooTick(ticker: string): Promise<LiveTickResponse> {
-  const yahooSym = YAHOO_SYMBOL_MAP[ticker] || ticker;
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
-    yahooSym
-  )}?interval=1m&range=1d`;
-
-  const res = await fetch(url, {
-    headers: { "User-Agent": "Mozilla/5.0" },
-    cache: "no-store",
-    signal: AbortSignal.timeout(2500),
+  const { result, lastStatus } = await fetchYahooChartJson(ticker, {
+    interval: "1m",
+    range: "1d",
+    timeoutMs: 2500,
   });
-  if (!res.ok) throw new Error(`Yahoo HTTP ${res.status}`);
-  const json = await res.json();
-  const result = json?.chart?.result?.[0];
+  if (!result) {
+    throw new Error(lastStatus > 0 ? `Yahoo HTTP ${lastStatus}` : "No Yahoo chart result");
+  }
   const meta = result?.meta;
   if (!meta) throw new Error("No Yahoo meta");
 

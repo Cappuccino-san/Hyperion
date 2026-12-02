@@ -6,7 +6,6 @@ import {
   globalContractsCache,
   NormalizedOptionContract,
   OptionsAnalyticsPayload,
-  parseOccSymbol,
   resolveTradierAccessToken,
 } from "@/lib/optionsExposure";
 import { TickerSymbol } from "@/store/useDashboardStore";
@@ -18,7 +17,11 @@ import {
   resolveContractsFromRawCacheEntry,
 } from "@/lib/tradeSignalEngine";
 import { fetchLiveTickQuote } from "@/lib/liveTick";
-import { fetchCboeDelayedChain } from "@/lib/cboeClient";
+import {
+  fetchCboeDelayedChain,
+  normalizeCboeChainContracts,
+} from "@/lib/cboeClient";
+import { fetchYahooChartJson } from "@/lib/yahooFinanceClient";
 import { isMarketOpen } from "@/lib/marketDataService";
 import {
   ensureLiveBotRunning,
@@ -75,20 +78,12 @@ async function fetchExtendedQuote(
       return null;
     }
 
-    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
-      ticker
-    )}?range=2d&interval=1m&includePrePost=true`;
-    const res = await fetch(url, {
-      headers: {
-        Accept: "application/json",
-        "User-Agent": "Mozilla/5.0 (compatible; HyperionAnalytics/1.0)",
-      },
-      cache: "no-store",
-      signal: AbortSignal.timeout(2500),
+    const { result } = await fetchYahooChartJson(ticker, {
+      interval: "1m",
+      range: "2d",
+      includePrePost: true,
+      timeoutMs: 2500,
     });
-    if (!res.ok) return null;
-    const json = await res.json();
-    const result = json?.chart?.result?.[0];
     const meta = result?.meta;
     if (!meta) return null;
 
@@ -277,36 +272,7 @@ async function fetchCboeOptions(
   const impliedVolatility =
     rawIv30 > 0 ? (rawIv30 > 2 ? rawIv30 / 100 : rawIv30) : 0.18;
 
-  const contracts: NormalizedOptionContract[] = [];
-
-  for (const rawOpt of data.options) {
-    const occSymbol = String(rawOpt.option ?? "");
-    const parsed = parseOccSymbol(occSymbol);
-    if (!parsed) continue;
-
-    const openInterest = Number(rawOpt.open_interest ?? 0);
-    const volume = Number(rawOpt.volume ?? 0);
-    if (openInterest <= 0 && volume <= 0) continue;
-
-    contracts.push({
-      symbol: occSymbol,
-      expiration: parsed.expiration,
-      optionType: parsed.optionType,
-      strike: parsed.strike,
-      openInterest,
-      volume,
-      iv: Number(rawOpt.iv ?? 0),
-      delta: Number(rawOpt.delta ?? 0),
-      gamma: Number(rawOpt.gamma ?? 0),
-      vega: Number(rawOpt.vega ?? 0),
-      percentChange: Number(rawOpt.percent_change ?? 0),
-      bid: Number(rawOpt.bid ?? 0),
-      ask: Number(rawOpt.ask ?? 0),
-      last: Number(rawOpt.last_trade_price ?? 0),
-      quoteSource: "DELAYED_CBOE",
-    });
-  }
-
+  const contracts = normalizeCboeChainContracts(data);
   if (contracts.length === 0) return null;
 
   const fetchedAtMs = cboeResult.fetchedAtMs;

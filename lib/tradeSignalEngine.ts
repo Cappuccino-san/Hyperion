@@ -11,6 +11,7 @@ import {
   scoreSetupExpectancy,
 } from "@/lib/alphaScorer";
 import { getSessionBoundsEt, getTodayEt } from "@/lib/gaiaSessionGuards";
+import { fetchYahooChartJson } from "@/lib/yahooFinanceClient";
 import { readAlphaPriorsSync, readIntradayStoreSync } from "@/lib/persistenceStore";
 import {
   type ContractType,
@@ -143,31 +144,15 @@ async function backfillIntradaySessionSignals(
   _store: DailyTradeStore,
   currentSpot: number
 ): Promise<boolean> {
-  const yahooSym =
-    normalizedTicker === "SPX" || normalizedTicker === "SPXW"
-      ? "^GSPC"
-      : normalizedTicker === "NDX" || normalizedTicker === "NDXP"
-        ? "^NDX"
-        : normalizedTicker;
-
   if (params.signal?.aborted) return false;
   try {
-    const res = await fetch(
-      `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
-        yahooSym
-      )}?interval=5m&range=2d&includePrePost=false`,
-      {
-        headers: {
-          Accept: "application/json",
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) HyperionTerminal/1.0",
-        },
-        cache: "no-store",
-        signal: params.signal,
-      }
-    );
-    if (!res.ok) return false;
-    const json = await res.json();
-    const result = json?.chart?.result?.[0];
+    const { result } = await fetchYahooChartJson(normalizedTicker, {
+      interval: "5m",
+      range: "2d",
+      includePrePost: false,
+      signal: params.signal,
+    });
+    if (!result) return false;
     const timestamps: number[] = result?.timestamp ?? [];
     const quote = result?.indicators?.quote?.[0];
     if (!quote || timestamps.length < 5) return false;

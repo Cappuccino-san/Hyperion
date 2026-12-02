@@ -122,7 +122,9 @@ export interface DurableKvAdapter {
 }
 
 const KEY_PREFIX = "hyperion:v1:";
-const RETENTION_DAYS = 14;
+export const TRADE_LEDGER_RETENTION_DAYS = 14;
+export const INTRADAY_RETENTION_DAYS = 7;
+const RETENTION_DAYS = TRADE_LEDGER_RETENTION_DAYS;
 
 export const ALPHA_PRIORS_SCHEMA_VERSION = 2;
 
@@ -275,23 +277,36 @@ function atomicWriteJsonSync(filePath: string, payload: unknown, compact = false
   return 0;
 }
 
-function reapStaleFiles(cacheDir: string, prefix: string, keepDays: number): void {
+function reapStaleFiles(
+  cacheDir: string,
+  prefix: string,
+  keepDays: number,
+  nowDate: Date = new Date(),
+  preserveDate?: string
+): string[] {
+  const pruned: string[] = [];
   try {
     const files = fs.readdirSync(cacheDir);
     const validDates = new Set<string>();
     for (let offset = 0; offset < keepDays; offset++) {
-      const dt = new Date();
+      const dt = new Date(nowDate.getTime());
       dt.setDate(dt.getDate() - offset);
       validDates.add(dt.toLocaleDateString("en-CA", { timeZone: "America/New_York" }));
     }
-    const staleTmpCutoffMs = Date.now() - 5 * 60_000;
+    if (preserveDate) {
+      validDates.add(preserveDate);
+    }
+    const staleTmpCutoffMs = nowDate.getTime() - 5 * 60_000;
     for (const f of files) {
-      // Never prune durable append-only dealer-flow tape archives
-      if (f === "dealer-flow-tape") continue;
+      // Never prune durable append-only dealer-flow tape archives or execution lease files
+      if (f === "dealer-flow-tape" || f === "execution-leader.lease.json") continue;
       if (f.startsWith(prefix) && f.includes(".json.tmp.")) {
         try {
           const full = path.join(cacheDir, f);
-          if (fs.statSync(full).mtimeMs < staleTmpCutoffMs) fs.unlinkSync(full);
+          if (fs.statSync(full).mtimeMs < staleTmpCutoffMs) {
+            fs.unlinkSync(full);
+            pruned.push(f);
+          }
         } catch {}
         continue;
       }
@@ -300,6 +315,7 @@ function reapStaleFiles(cacheDir: string, prefix: string, keepDays: number): voi
         if (match && !validDates.has(match[1])) {
           try {
             fs.unlinkSync(path.join(cacheDir, f));
+            pruned.push(f);
           } catch {}
         }
       }
@@ -307,6 +323,23 @@ function reapStaleFiles(cacheDir: string, prefix: string, keepDays: number): voi
   } catch {
     // Non-fatal
   }
+  return pruned;
+}
+
+export function pruneExpiredCacheFiles(
+  cacheDir: string = getPersistenceCacheDir(),
+  nowDate: Date = new Date()
+): { cacheDir: string; prunedFiles: string[] } {
+  if (!fs.existsSync(cacheDir)) {
+    return { cacheDir, prunedFiles: [] };
+  }
+  const prunedFiles = [
+    ...reapStaleFiles(cacheDir, "active-trades-", TRADE_LEDGER_RETENTION_DAYS, nowDate),
+    ...reapStaleFiles(cacheDir, "intraday-", INTRADAY_RETENTION_DAYS, nowDate),
+    ...reapStaleFiles(cacheDir, "supervisor-policy-", TRADE_LEDGER_RETENTION_DAYS, nowDate),
+    ...reapStaleFiles(cacheDir, "post-mortem-", TRADE_LEDGER_RETENTION_DAYS, nowDate),
+  ];
+  return { cacheDir, prunedFiles };
 }
 
 function resolveDurableAdapter(): DurableKvAdapter | null {
@@ -636,7 +669,7 @@ export function readSessionLedgerSync(sessionDate?: string): DailyTradeStore {
     return memEntry.store;
   }
 
-  reapStaleFiles(cacheDir, "active-trades-", RETENTION_DAYS);
+  reapStaleFiles(cacheDir, "active-trades-", RETENTION_DAYS, new Date(), targetDate);
 
   if (fs.existsSync(filePath)) {
     try {
@@ -749,7 +782,7 @@ export function readIntradayStoreSync(sessionDate?: string): DailyStore {
     return memEntry.store;
   }
 
-  reapStaleFiles(cacheDir, "intraday-", RETENTION_DAYS);
+  reapStaleFiles(cacheDir, "intraday-", INTRADAY_RETENTION_DAYS, new Date(), targetDate);
 
   if (fs.existsSync(filePath)) {
     try {
@@ -817,7 +850,7 @@ export function readSupervisorPolicySync(
 export function writeSupervisorPolicySync(policy: SessionPlaybookPolicy): void {
   const sym = policy.ticker.trim().toUpperCase();
   const cacheDir = getPersistenceCacheDir();
-  reapStaleFiles(cacheDir, "supervisor-policy-", RETENTION_DAYS);
+  reapStaleFiles(cacheDir, "supervisor-policy-", RETENTION_DAYS, new Date(), policy.sessionDate);
   const filePath = path.join(cacheDir, `supervisor-policy-${policy.sessionDate}-${sym}.json`);
   const mtimeMs = atomicWriteJsonSync(filePath, policy);
   getPolicyMemMap().set(`${policy.sessionDate}:${sym}`, { policy, mtimeMs });
@@ -855,7 +888,7 @@ export async function readSupervisorPolicy(
 export async function writeSupervisorPolicy(policy: SessionPlaybookPolicy): Promise<void> {
   const sym = policy.ticker.trim().toUpperCase();
   const cacheDir = getPersistenceCacheDir();
-  reapStaleFiles(cacheDir, "supervisor-policy-", RETENTION_DAYS);
+  reapStaleFiles(cacheDir, "supervisor-policy-", RETENTION_DAYS, new Date(), policy.sessionDate);
   const filePath = path.join(cacheDir, `supervisor-policy-${policy.sessionDate}-${sym}.json`);
   const mtimeMs = atomicWriteJsonSync(filePath, policy);
   getPolicyMemMap().set(`${policy.sessionDate}:${sym}`, { policy, mtimeMs });
@@ -974,7 +1007,7 @@ export async function readPostMarketAttribution(
 export async function writePostMarketAttribution(report: PostMarketAttributionReport): Promise<void> {
   const sym = report.ticker.trim().toUpperCase();
   const cacheDir = getPersistenceCacheDir();
-  reapStaleFiles(cacheDir, "post-mortem-", RETENTION_DAYS);
+  reapStaleFiles(cacheDir, "post-mortem-", RETENTION_DAYS, new Date(), report.sessionDate);
   const filePath = path.join(cacheDir, `post-mortem-${report.sessionDate}-${sym}.json`);
   atomicWriteJsonSync(filePath, report);
   await writeRemoteNow(`${KEY_PREFIX}post-mortem:${report.sessionDate}:${sym}`, report);
