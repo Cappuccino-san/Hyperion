@@ -34,7 +34,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      target: development
+      target: auditor
     container_name: hyperion-auditor
     profiles:
       - audit

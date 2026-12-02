@@ -9,7 +9,8 @@
  * 5. Real-time execution status evaluator transitions cleanly (PENDING, TRIGGERED, T1 HIT, T2 HIT, STOPPED).
  */
 
-import assert from "node:assert";
+import { test } from "node:test";
+import assert from "node:assert/strict";
 import {
   generateDailyPlaybook,
   generateCallPick,
@@ -21,27 +22,7 @@ import {
   PLAYBOOK_TICKER_UNIVERSE,
 } from "../playbookEngine";
 
-console.log("\n=======================================================");
-console.log("Running Hyperion 0DTE Playbook Engine Verification Suite");
-console.log("=======================================================\n");
-
-let testsRun = 0;
-let testsPassed = 0;
-
-function runTest(name: string, fn: () => void) {
-  testsRun++;
-  try {
-    fn();
-    testsPassed++;
-    console.log(`[PASS] ${name}`);
-  } catch (error: any) {
-    console.error(`[FAIL] ${name}`);
-    console.error(error.message || error);
-    process.exitCode = 1;
-  }
-}
-
-runTest("generateDailyPlaybook produces exactly Top 3 Calls and Top 3 Puts", () => {
+test("generateDailyPlaybook produces exactly Top 3 Calls and Top 3 Puts", () => {
   const playbook = generateDailyPlaybook();
   assert.ok(playbook.topCalls, "topCalls must be defined");
   assert.ok(playbook.topPuts, "topPuts must be defined");
@@ -50,7 +31,7 @@ runTest("generateDailyPlaybook produces exactly Top 3 Calls and Top 3 Puts", () 
   assert.strictEqual(playbook.picks.length, 6, "Must contain 6 total picks");
 });
 
-runTest("Call Pick Invariant: stopLoss < entryTrigger < target1 < target2 strictly", () => {
+test("Call Pick Invariant: stopLoss < entryTrigger < target1 < target2 strictly", () => {
   const playbook = generateDailyPlaybook();
   for (const call of playbook.topCalls!) {
     assert.strictEqual(call.type, "CALL");
@@ -77,7 +58,7 @@ runTest("Call Pick Invariant: stopLoss < entryTrigger < target1 < target2 strict
   }
 });
 
-runTest("Put Pick Invariant: stopLoss > entryTrigger > target1 > target2 strictly", () => {
+test("Put Pick Invariant: stopLoss > entryTrigger > target1 > target2 strictly", () => {
   const playbook = generateDailyPlaybook();
   for (const put of playbook.topPuts!) {
     assert.strictEqual(put.type, "PUT");
@@ -104,7 +85,7 @@ runTest("Put Pick Invariant: stopLoss > entryTrigger > target1 > target2 strictl
   }
 });
 
-runTest("Target 2 strictly matches daily Expected Move boundaries within ±0.01", () => {
+test("Target 2 strictly matches daily Expected Move boundaries within ±0.01", () => {
   const playbook = generateDailyPlaybook();
 
   // For Calls: target2 matches expectedMove.high (Edge_high = Spot + EM)
@@ -127,7 +108,7 @@ runTest("Target 2 strictly matches daily Expected Move boundaries within ±0.01"
   }
 });
 
-runTest("Mathematical boundary derivation holds across entire 8-ticker universe", () => {
+test("Mathematical boundary derivation holds across entire 8-ticker universe", () => {
   for (const ticker of PLAYBOOK_TICKER_UNIVERSE) {
     const telemetry = buildLiveTelemetryForTicker(ticker);
     const call = generateCallPick(telemetry);
@@ -161,7 +142,7 @@ runTest("Mathematical boundary derivation holds across entire 8-ticker universe"
   }
 });
 
-runTest("ATM Straddle formula: EM_daily = 0.85 * (Call_ATM + Put_ATM)", () => {
+test("ATM Straddle formula: EM_daily = 0.85 * (Call_ATM + Put_ATM)", () => {
   // Test straddle calculation: Call $1.20, Put $0.80 -> EM = 0.85 * 2.00 = 1.70
   const em = calculateExpectedMove(100, 0.2, 1.2, 0.8);
   assert.strictEqual(em, 1.7);
@@ -176,7 +157,7 @@ runTest("ATM Straddle formula: EM_daily = 0.85 * (Call_ATM + Put_ATM)", () => {
   assert.strictEqual(blownOutStraddleEm, fallbackEm, "Blown-out straddle (>8% spot) must fall back to Rule of 16");
 });
 
-runTest("Real-time execution status evaluator transitions correctly", () => {
+test("Real-time execution status evaluator transitions correctly", () => {
   // Setup sample Call: Spot 100, Entry 100.50, Stop 99.60, T1 102.50, T2 105.00
   const sampleCall = generateCallPick({
     ticker: "TEST",
@@ -236,7 +217,7 @@ runTest("Real-time execution status evaluator transitions correctly", () => {
   assert.strictEqual(evaluateExecutionStatus(samplePut, samplePut.stopLossPrice + 0.05), "STOPPED");
 });
 
-runTest("computeTargetProgress calculates accurate 0-100% distance", () => {
+test("computeTargetProgress calculates accurate 0-100% distance", () => {
   const sampleCall = generateCallPick({
     ticker: "TEST",
     spotPrice: 100.0,
@@ -261,11 +242,3 @@ runTest("computeTargetProgress calculates accurate 0-100% distance", () => {
   const progress = computeTargetProgress(sampleCall, midpoint);
   assert.ok(Math.abs(progress - 50) <= 0.1, `Midpoint progress should be 50%, got ${progress}`);
 });
-
-console.log("\n=======================================================");
-console.log(`Playbook Engine Test Results: ${testsPassed} / ${testsRun} Passed`);
-console.log("=======================================================\n");
-
-if (testsPassed !== testsRun) {
-  process.exit(1);
-}

@@ -8,7 +8,8 @@
  * 4. Dollar-Gamma trade weighting formulation accuracy.
  */
 
-import assert from "node:assert";
+import { test } from "node:test";
+import assert from "node:assert/strict";
 import {
   FlowGammaVwapEngine,
   calculateDollarGammaWeight,
@@ -18,30 +19,10 @@ import {
   evaluateSpectralFlowAndFluxAtTau,
 } from "../flowGammaVwap";
 
-console.log("\n=======================================================");
-console.log("Running Flow VWAP x Gamma Engine Verification Suite");
-console.log("=======================================================\n");
-
-let testsRun = 0;
-let testsPassed = 0;
-
-function runTest(name: string, fn: () => void) {
-  testsRun++;
-  try {
-    fn();
-    testsPassed++;
-    console.log(`[PASS] ${name}`);
-  } catch (err: any) {
-    console.error(`[FAIL] ${name}`);
-    console.error(err);
-    process.exitCode = 1;
-  }
-}
-
 // -------------------------------------------------------------
 // Test 1: Zero flow prints default gracefully to spot without NaN
 // -------------------------------------------------------------
-runTest("Zero flow prints default gracefully to spot without NaN or divide-by-zero", () => {
+test("Zero flow prints default gracefully to spot without NaN or divide-by-zero", () => {
   const engine = new FlowGammaVwapEngine(580.5);
   const snap1 = engine.getSnapshot();
 
@@ -67,7 +48,7 @@ runTest("Zero flow prints default gracefully to spot without NaN or divide-by-ze
 // -------------------------------------------------------------
 // Test 2: Symmetrical prints produce sigma equal to standard unweighted deviations
 // -------------------------------------------------------------
-runTest("Symmetrical prints produce sigma equal to standard unweighted deviations", () => {
+test("Symmetrical prints produce sigma equal to standard unweighted deviations", () => {
   const engine = new FlowGammaVwapEngine();
 
   // Two symmetrical prints: 500 and 520 with identical weight W
@@ -102,7 +83,7 @@ runTest("Symmetrical prints produce sigma equal to standard unweighted deviation
 // -------------------------------------------------------------
 // Test 3: Session reset clears accumulators to zero
 // -------------------------------------------------------------
-runTest("Session reset clears accumulators to zero", () => {
+test("Session reset clears accumulators to zero", () => {
   const engine = new FlowGammaVwapEngine();
   engine.addPoint(580, 5000);
   engine.addPoint(582, 8000);
@@ -125,7 +106,7 @@ runTest("Session reset clears accumulators to zero", () => {
 // -------------------------------------------------------------
 // Test 4: Dollar-Gamma trade weighting formulation
 // -------------------------------------------------------------
-runTest("Dollar-Gamma Trade Weighting matches formula |Pi_i * Gamma_i * S_t^2 * 0.01|", () => {
+test("Dollar-Gamma Trade Weighting matches formula |Pi_i * Gamma_i * S_t^2 * 0.01|", () => {
   // Trade: size = 50 contracts, premium = $3.20, spot = $590.00, gamma = 0.04
   // Pi_i = 50 * 3.20 * 100 = $16,000 premium transacted
   // S_t^2 = 590^2 = 348,100
@@ -161,7 +142,7 @@ runTest("Dollar-Gamma Trade Weighting matches formula |Pi_i * Gamma_i * S_t^2 * 
 // -------------------------------------------------------------
 // Test 5: Bar-by-bar series calculation
 // -------------------------------------------------------------
-runTest("computeBarFlowGammaVwapSeries generates valid sequential trajectory", () => {
+test("computeBarFlowGammaVwapSeries generates valid sequential trajectory", () => {
   const candles = [
     { timestamp: 1000, open: 580, high: 581, low: 579, close: 580.5, volume: 500 },
     { timestamp: 2000, open: 580.5, high: 582, low: 580, close: 581.5, volume: 800 },
@@ -183,7 +164,7 @@ runTest("computeBarFlowGammaVwapSeries generates valid sequential trajectory", (
 // -------------------------------------------------------------
 // Test 6: Spectral Diffusion Flow VWAP & Flux Field PDEs (Pe, chi, J_c, A(T))
 // -------------------------------------------------------------
-runTest("Spectral Flow VWAP & Flux Field PDEs satisfy boundary conditions and chi in (0, 1)", () => {
+test("Spectral Flow VWAP & Flux Field PDEs satisfy boundary conditions and chi in (0, 1)", () => {
   // Verify chi = 1 / (1 - e^{-Pe}) - 1 / Pe sits strictly inside (0, 1)
   const chiZero = computeCeilingShareChi(0);
   assert.strictEqual(chiZero, 0.5, "At Pe = 0, ceiling share chi must equal 0.5");
@@ -236,7 +217,7 @@ runTest("Spectral Flow VWAP & Flux Field PDEs satisfy boundary conditions and ch
   assert.ok(late.fluxAlpha > early.fluxAlpha, "Flux Alpha A(T) grows monotonically as T increases");
 });
 
-runTest("Windowed 30m Impulse Flux (impulseChi / deltaChi6Bar) recovers on afternoon bounce despite morning flush lag", () => {
+test("Windowed 30m Impulse Flux (impulseChi / deltaChi6Bar) recovers on afternoon bounce despite morning flush lag", () => {
   const baseTs = 1794579000; // 09:00 ET
   const candles = [
     { timestamp: baseTs, etMins: 540, open: 762, high: 762.5, low: 761.5, close: 762, volume: 10000 },
@@ -257,7 +238,7 @@ runTest("Windowed 30m Impulse Flux (impulseChi / deltaChi6Bar) recovers on after
   assert.ok((bounceBar.deltaChi6Bar ?? 0) > 0, `Expected positive deltaChi6Bar on reclaim, got ${bounceBar.deltaChi6Bar}`);
 });
 
-runTest("Causal prefix invariance across pre-market and 09:30 ET RTH session reset (zero future lookahead)", () => {
+test("Causal prefix invariance across pre-market and 09:30 ET RTH session reset (zero future lookahead)", () => {
   // 09:20 ET (560) .. 10:15 ET (615) on 2026-11-13
   const baseTs = 1794579600; // 2026-11-13 09:20:00 ET (Wait: explicit etMins works + timestamp spacing)
   const bars = [
@@ -286,7 +267,7 @@ runTest("Causal prefix invariance across pre-market and 09:30 ET RTH session res
   assert.ok(typeof lastSnap.deltaImpulseChi6Bar === "number", "deltaImpulseChi6Bar must be a finite number");
 });
 
-runTest("Midday (11:30 AM ET) Put Wall Reclaim yields impulseChi >= 0.60, impulsePeclet > 0 & deltaNetFlux6Bar > 0", () => {
+test("Midday (11:30 AM ET) Put Wall Reclaim yields impulseChi >= 0.60, impulsePeclet > 0 & deltaNetFlux6Bar > 0", () => {
   // Morning flush 09:30 (570) -> 11:00 (660), followed by 6-bar 11:05..11:30 (665..690) Put Wall reclaim
   const baseTs = 1794580200; // 09:30:00 ET on 2026-11-13
   const candles = [
@@ -310,7 +291,7 @@ runTest("Midday (11:30 AM ET) Put Wall Reclaim yields impulseChi >= 0.60, impuls
   assert.ok((reclaim1130.deltaNetFlux6Bar ?? 0) > 0, `Expected deltaNetFlux6Bar > 0 (got ${reclaim1130.deltaNetFlux6Bar})`);
 });
 
-runTest("Symmetrical Midday (11:30 AM ET) Call Wall Rejection yields impulseChi <= 0.40, impulsePeclet < 0 & deltaNetFlux6Bar < 0", () => {
+test("Symmetrical Midday (11:30 AM ET) Call Wall Rejection yields impulseChi <= 0.40, impulsePeclet < 0 & deltaNetFlux6Bar < 0", () => {
   // Morning squeeze 09:30 -> 11:00 into Call Wall 762, followed by 6-bar 11:05..11:30 rejection
   const baseTs = 1794580200;
   const candles = [
@@ -334,7 +315,7 @@ runTest("Symmetrical Midday (11:30 AM ET) Call Wall Rejection yields impulseChi 
   assert.ok((reject1130.deltaNetFlux6Bar ?? 0) < 0, `Expected deltaNetFlux6Bar < 0 (got ${reject1130.deltaNetFlux6Bar})`);
 });
 
-runTest("09:30 ET RTH Session Boundary resets accumulators & maintains exact causal prefix invariance", () => {
+test("09:30 ET RTH Session Boundary resets accumulators & maintains exact causal prefix invariance", () => {
   const baseTs = 1794579600; // 09:20 ET
   const bars = [
     { timestamp: baseTs, etMins: 560, open: 768.0, high: 768.5, low: 767.5, close: 768.2, volume: 20000 }, // pre-market far above RTH
@@ -348,7 +329,7 @@ runTest("09:30 ET RTH Session Boundary resets accumulators & maintains exact cau
   assert.strictEqual(computeBarFlowGammaVwapSeries(bars.slice(0, 3))[2].netFluxJ, full[2].netFluxJ, "09:30 reset bar netFluxJ is strictly causal");
 });
 
-runTest("09:30 OPEN Dispersion Floor & Smooth RTH Seed prevent ±1σ/±2σ funnel pinch", () => {
+test("09:30 OPEN Dispersion Floor & Smooth RTH Seed prevent ±1σ/±2σ funnel pinch", () => {
   const baseTs = 1794579600; // 09:20 ET
   const bars = [
     { timestamp: baseTs + 0, etMins: 560, open: 585.0, high: 586.0, low: 584.2, close: 585.4, volume: 18000 },
@@ -380,7 +361,3 @@ runTest("09:30 OPEN Dispersion Floor & Smooth RTH Seed prevent ±1σ/±2σ funne
   assert.strictEqual(prefix3[2].sigma, openBar.sigma, "09:30 sigma must remain strictly causal");
   assert.strictEqual(prefix3[2].flowVwap, openBar.flowVwap, "09:30 flowVwap must remain strictly causal");
 });
-
-console.log(`\n=======================================================`);
-console.log(`Test Results: ${testsPassed} / ${testsRun} Passed`);
-console.log(`=======================================================\n`);

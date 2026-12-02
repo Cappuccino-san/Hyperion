@@ -23,6 +23,26 @@ EXPOSE 3000
 CMD ["npm", "run", "dev"]
 
 # ------------------------------------------------------------------------------
+# Auditor Stage (non-root background audit daemon matching runner uid 1001)
+# ------------------------------------------------------------------------------
+FROM base AS auditor
+WORKDIR /app
+
+ENV NODE_ENV=production
+ENV NEXT_TELEMETRY_DISABLED=1
+
+RUN addgroup --system --gid 1001 nodejs && \
+    adduser --system --uid 1001 nextjs
+
+COPY --from=deps --chown=nextjs:nodejs /app/node_modules ./node_modules
+COPY --chown=nextjs:nodejs . .
+RUN mkdir -p /app/.cache && chown -R nextjs:nodejs /app/.cache
+
+USER nextjs
+
+CMD ["npm", "run", "daemon:audit"]
+
+# ------------------------------------------------------------------------------
 # Builder Stage (builds standalone Next.js bundle)
 # ------------------------------------------------------------------------------
 FROM base AS builder
