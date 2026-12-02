@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect } from "react";
+import dynamic from "next/dynamic";
 import { TopNavBar } from "@/components/header/TopNavBar";
 import { TickerNav } from "@/components/header/TickerNav";
 import { SpotDisplay } from "@/components/header/SpotDisplay";
@@ -9,12 +10,33 @@ import { MetricsRow } from "@/components/metrics/MetricsRow";
 import { IntradayChart } from "@/components/intraday/IntradayChart";
 import { AlertsFeed } from "@/components/intraday/AlertsFeed";
 import { HeatmapTable } from "@/components/heatmap/HeatmapTable";
-import { QuadView } from "@/components/views/QuadView";
-import { GaiaView } from "@/components/views/GaiaView";
-import { ScannerView } from "@/components/views/ScannerView";
-import { RecapView } from "@/components/views/RecapView";
 import { AppFooter } from "@/components/layout/AppFooter";
 import { useDashboardStore } from "@/store/useDashboardStore";
+
+function ViewLoadingShell({ label }: { label: string }) {
+  return (
+    <div className="flex min-h-[420px] items-center justify-center rounded-xl border border-white/10 bg-[#0d101c] font-mono text-xs text-slate-400">
+      Loading {label}…
+    </div>
+  );
+}
+
+const QuadView = dynamic(
+  () => import("@/components/views/QuadView").then((m) => m.QuadView),
+  { loading: () => <ViewLoadingShell label="Quad Index Matrix" /> }
+);
+const GaiaView = dynamic(
+  () => import("@/components/views/GaiaView").then((m) => m.GaiaView),
+  { loading: () => <ViewLoadingShell label="Gaia Flow & GEX" /> }
+);
+const ScannerView = dynamic(
+  () => import("@/components/views/ScannerView").then((m) => m.ScannerView),
+  { loading: () => <ViewLoadingShell label="0DTE Scanner" /> }
+);
+const RecapView = dynamic(
+  () => import("@/components/views/RecapView").then((m) => m.RecapView),
+  { loading: () => <ViewLoadingShell label="Session Recap" /> }
+);
 
 export default function DashboardPage() {
   const activeView = useDashboardStore((state) => state.activeView);

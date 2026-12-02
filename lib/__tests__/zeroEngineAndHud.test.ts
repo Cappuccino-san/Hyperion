@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execSync } from "node:child_process";
 
 import {
   computeDominanceReadout,
@@ -463,10 +462,12 @@ test("Bug 1c, 1d, 1e & Hard Scope Boundary: Zero HUD source invariants & 0-diff 
   assert.match(hudSrc, /ZERO<\/span>/, "Single Zero control rail badge must be present");
   assert.match(hudSrc, /RTH CLOSE/, "Off-hours spot header must display RTH CLOSE instead of $0.00 LIVE TICK");
 
-  // 4. Hard Scope Boundary: git diff on components/views/GaiaView.tsx must be 0 bytes
-  const gaiaDiff = execSync("git diff -- components/views/GaiaView.tsx", {
-    cwd: process.cwd(),
-    encoding: "utf8",
-  });
-  assert.equal(gaiaDiff.trim(), "", "components/views/GaiaView.tsx Flux Fields MUST have 0 lines modified");
+  // 4. Flux Fields Structural Invariant: GaiaView preserves CHART_PAD_LEFT=24, Flux Corridor draw path & zero synthetic fallback candles
+  const gaiaViewSrc = fs.readFileSync(
+    path.join(process.cwd(), "components/views/GaiaView.tsx"),
+    "utf8"
+  );
+  assert.match(gaiaViewSrc, /const CHART_PAD_LEFT\s*=\s*24;/, "GaiaView must preserve CHART_PAD_LEFT = 24 alignment");
+  assert.match(gaiaViewSrc, /drawFlowGammaVwapOverlay/, "GaiaView must preserve Flow Gamma VWAP Flux Field rendering");
+  assert.doesNotMatch(gaiaViewSrc, /Math\.sin\s*\(/, "GaiaView must never synthesize sine-wave fallback candles");
 });

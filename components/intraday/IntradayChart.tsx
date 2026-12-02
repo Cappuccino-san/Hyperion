@@ -127,13 +127,13 @@ export function IntradayChart({
     return () => observer.disconnect();
   }, []);
 
-  const rawPoints = propPoints ?? storePoints ?? [];
   const sigma =
     typeof flowGammaVwapData?.sigma === "number" && Number.isFinite(flowGammaVwapData.sigma)
       ? flowGammaVwapData.sigma
       : 0;
 
   const displayData = useMemo(() => {
+    const rawPoints = propPoints ?? storePoints ?? [];
     if (!rawPoints || rawPoints.length === 0) return [];
     const valid = rawPoints.filter(
       (d) => typeof d.spot === "number" && Number.isFinite(d.spot) && d.spot > 0
@@ -155,7 +155,7 @@ export function IntradayChart({
         lower2s: l2,
       };
     });
-  }, [rawPoints, flowGammaVwapData?.flowVwap, sigma]);
+  }, [propPoints, storePoints, flowGammaVwapData?.flowVwap, sigma]);
 
   const stabilizedSeries = useMemo(() => {
     if (displayData.length < 2) return null;

@@ -9,11 +9,25 @@ import {
 } from "@/lib/flowGammaVwap";
 import {
   PrzmTopDeck,
-  PrzmCallLogDeck,
   PrzmCandlePoint,
   PrzmSignalPoint,
   ServerTradeData,
 } from "./PrzmTacticalHud";
+import { CallLogPanel } from "@/components/gaia/CallLogPanel";
+import { FlowVwapBandsLayer } from "@/components/gaia/layers/FlowVwapBandsLayer";
+import { FluxHistogramLayer } from "@/components/gaia/layers/FluxHistogramLayer";
+import { ServerExecutionMarkersLayer } from "@/components/gaia/layers/ServerExecutionMarkersLayer";
+import {
+  EXTENDED_SESSION_START_MINS,
+  EXTENDED_SESSION_END_MINS,
+  EXTENDED_SESSION_SPAN_MINS,
+  RTH_OPEN_MINS,
+  RTH_CLOSE_MINS,
+  EXTENDED_SESSION_TICKS,
+  resolveBarEtMinutes,
+  formatTimeEt,
+  type SessionTickMilestone,
+} from "@/components/gaia/math/viewportProjection";
 import {
   GaiaSignalFsm,
   GaiaBarData,
@@ -22,8 +36,6 @@ import {
 import type { SessionPlaybookPolicy } from "@/lib/persistenceStore";
 import type { ZeroShadowReadout } from "@/lib/zeroShadowLedger";
 import {
-  RTH_OPEN_MINS as GUARD_RTH_OPEN_MINS,
-  RTH_CLOSE_MINS as GUARD_RTH_CLOSE_MINS,
   etMinutesOfDay,
   getSessionBoundsEt,
   getTodayEt,
@@ -114,130 +126,16 @@ interface TimeTick {
   isRthOpen: boolean;
 }
 
-// ============================================================================
-// EXTENDED SESSION TIMELINE (7:00 AM - 5:00 PM ET) CONSTANTS & HELPERS
-// ============================================================================
-
-export const EXTENDED_SESSION_START_MINS = 0; // 12:00 AM ET (0 * 60)
-export const EXTENDED_SESSION_END_MINS = 1440;  // 12:00 AM next day ET (24 * 60)
-export const EXTENDED_SESSION_SPAN_MINS = 1440; // Full 24 hours (1440 mins, 288 5m slots)
-export const RTH_OPEN_MINS = GUARD_RTH_OPEN_MINS;               // 09:30 AM ET (9 * 60 + 30)
-export const RTH_CLOSE_MINS = GUARD_RTH_CLOSE_MINS;              // 04:00 PM ET (16 * 60)
-
-export interface SessionTickMilestone {
-  etMins: number;
-  label: string;
-  isMajor?: boolean;
-  isRthBoundary?: boolean;
-}
-
-export const EXTENDED_SESSION_TICKS: readonly SessionTickMilestone[] = [
-  { etMins: 0, label: "12:00am", isMajor: true },
-  { etMins: 180, label: "3:00am", isMajor: true },
-  { etMins: 360, label: "6:00am", isMajor: true },
-  { etMins: 570, label: "9:30am", isMajor: true, isRthBoundary: true },
-  { etMins: 720, label: "12:00pm", isMajor: true },
-  { etMins: 960, label: "4:00pm", isMajor: true, isRthBoundary: true },
-  { etMins: 1140, label: "7:00pm", isMajor: true },
-  { etMins: 1320, label: "10:00pm", isMajor: true },
-] as const;
-
-export function resolveBarEtMinutes(
-  bar: {
-    etMins?: number | null;
-    timestamp?: number | string | null;
-    time?: number | string | null;
-    t?: number | string | null;
-    timeLabel?: string | null;
-    label?: string | null;
-  },
-  index: number,
-  totalBars: number
-): number {
-  if (typeof bar.etMins === "number" && Number.isFinite(bar.etMins)) {
-    return bar.etMins;
-  }
-
-  const rawTs = bar.timestamp ?? bar.t ?? bar.time;
-  if (typeof rawTs === "number" && Number.isFinite(rawTs) && rawTs > 1_000_000_000) {
-    const ms = rawTs < 1e12 ? rawTs * 1000 : rawTs;
-    const parts = ET_PARTS_FORMATTER.formatToParts(new Date(ms));
-    const h = Number(parts.find((p) => p.type === "hour")?.value ?? NaN);
-    const m = Number(parts.find((p) => p.type === "minute")?.value ?? NaN);
-    const s = Number(parts.find((p) => p.type === "second")?.value ?? 0);
-    if (Number.isFinite(h) && Number.isFinite(m)) {
-      const normalizedH = h === 24 ? 0 : h;
-      return normalizedH * 60 + m + s / 60;
-    }
-  }
-
-  const rawStr =
-    typeof rawTs === "string"
-      ? rawTs
-      : typeof bar.timeLabel === "string"
-      ? bar.timeLabel
-      : typeof bar.label === "string"
-      ? bar.label
-      : null;
-
-  if (rawStr) {
-    const timeMatch = rawStr.match(/(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?/i);
-    if (timeMatch && !rawStr.includes("T")) {
-      let h = parseInt(timeMatch[1], 10);
-      const m = parseInt(timeMatch[2], 10);
-      const s = timeMatch[3] ? parseInt(timeMatch[3], 10) : 0;
-      const meridiem = timeMatch[4]?.toLowerCase();
-      if (meridiem === "pm" && h < 12) h += 12;
-      if (meridiem === "am" && h === 12) h = 0;
-      return h * 60 + m + s / 60;
-    }
-    const parsedMs = Date.parse(rawStr);
-    if (Number.isFinite(parsedMs)) {
-      const parts = ET_PARTS_FORMATTER.formatToParts(new Date(parsedMs));
-      const h = Number(parts.find((p) => p.type === "hour")?.value ?? NaN);
-      const m = Number(parts.find((p) => p.type === "minute")?.value ?? NaN);
-      const s = Number(parts.find((p) => p.type === "second")?.value ?? 0);
-      if (Number.isFinite(h) && Number.isFinite(m)) {
-        const normalizedH = h === 24 ? 0 : h;
-        return normalizedH * 60 + m + s / 60;
-      }
-    }
-  }
-
-  const ratio = totalBars > 1 ? index / (totalBars - 1) : 0;
-  return EXTENDED_SESSION_START_MINS + ratio * EXTENDED_SESSION_SPAN_MINS;
-}
-
-const ET_TIME_FORMATTER = new Intl.DateTimeFormat("en-US", {
-  timeZone: "America/New_York",
-  hour: "numeric",
-  minute: "2-digit",
-  hour12: true,
-});
-
-const ET_PARTS_FORMATTER = new Intl.DateTimeFormat("en-US", {
-  timeZone: "America/New_York",
-  hour: "numeric",
-  minute: "2-digit",
-  hour12: false,
-});
-
-function formatTimeEt(epochMs: number): { short: string; full: string; isMajor: boolean; isRthOpen: boolean } {
-  const d = new Date(epochMs);
-  const full = `${ET_TIME_FORMATTER.format(d)} ET`;
-  const parts = ET_PARTS_FORMATTER.formatToParts(d);
-  const hour24 = parseInt(parts.find((p) => p.type === "hour")?.value ?? "9", 10);
-  const minute = parseInt(parts.find((p) => p.type === "minute")?.value ?? "30", 10);
-
-  const ampm = hour24 >= 12 ? "pm" : "am";
-  const hour12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
-
-  const isRthOpen = hour24 === 9 && minute === 30;
-  const isMajor = minute === 0 || isRthOpen;
-
-  const short = `${hour12}:${minute.toString().padStart(2, "0")}${ampm}`;
-  return { short, full, isMajor, isRthOpen };
-}
+export {
+  EXTENDED_SESSION_START_MINS,
+  EXTENDED_SESSION_END_MINS,
+  EXTENDED_SESSION_SPAN_MINS,
+  RTH_OPEN_MINS,
+  RTH_CLOSE_MINS,
+  EXTENDED_SESSION_TICKS,
+  resolveBarEtMinutes,
+  type SessionTickMilestone,
+};
 
 const GaiaCallPutBiasHudInner: React.FC<GaiaCallPutBiasHudProps> = ({
   symbol,
@@ -521,7 +419,7 @@ const GaiaCallPutBiasHudInner: React.FC<GaiaCallPutBiasHudProps> = ({
     }
 
     return cloned;
-  }, [candles, bars, rawLiveSpot, storeActiveTicker, liveTickPrice, liveTickCount, liveTickMarketOpen, activeSymbol, isReplayMode]);
+  }, [candles, bars, rawLiveSpot, storeActiveTicker, liveTickPrice, liveTickMarketOpen, activeSymbol, isReplayMode]);
 
   // 2. Compute Bar-by-Bar Flow VWAP & Spectral Flux Series anchored to 0DTE tactical walls & live intra-bar tick
   const pdeSeries = useMemo(() => {
@@ -643,7 +541,7 @@ const GaiaCallPutBiasHudInner: React.FC<GaiaCallPutBiasHudProps> = ({
       current,
       span: adjustedSpan,
     };
-  }, [effectiveCandles, fallbackReferenceSpot, activeSymbol, yPanOffset, yScale]);
+  }, [effectiveCandles, fallbackReferenceSpot, yPanOffset, yScale]);
 
   // Coordinate Projection Helpers (Left-Anchored 1:1 with GaiaView minsToX)
   const xFromEtMins = useCallback(
@@ -1847,335 +1745,33 @@ const GaiaCallPutBiasHudInner: React.FC<GaiaCallPutBiasHudProps> = ({
           })}
 
           <g clipPath={`url(#plot-clip-${uid})`}>
-          {/* Vertical Time Milestone Guides (cutting across all panes for clear timing) */}
-          {timeTicks.map((t, idx) => {
-            if (t.x < padLeft || t.x > padLeft + plotW + 2) return null;
-            return (
-              <line
-                key={`time-guide-${idx}`}
-                x1={t.x}
-                y1={padTop}
-                x2={t.x}
-                y2={histBottom}
-                stroke={t.isRthOpen ? "#2dd4bf" : "#1e293b"}
-                strokeWidth={t.isRthOpen ? 1.5 : 1}
-                strokeDasharray={t.isRthOpen ? "none" : "3 5"}
-                opacity={t.isRthOpen ? 0.75 : 0.6}
-              />
-            );
-          })}
-
-          {/* Dynamic Regime Area Shading Underneath Price Curve */}
-          {regimeSegments.map((seg, idx) => (
-            <path
-              key={`seg-${idx}`}
-              d={seg.path}
-              fill={seg.regime === "CALL" ? `url(#cyan-regime-${uid})` : `url(#red-regime-${uid})`}
-              opacity={seg.opacity}
-            />
-          ))}
-
-          {/* Flow VWAP Trajectory (Orange Smooth Curve) */}
-          <path
-            d={vwapLineD}
-            fill="none"
-            stroke="#f59e0b"
-            strokeWidth="1.6"
-            strokeDasharray="4 3"
-            opacity="0.8"
+          <FlowVwapBandsLayer
+            uid={uid}
+            padLeft={padLeft}
+            padTop={padTop}
+            plotW={plotW}
+            histBottom={histBottom}
+            timeTicks={timeTicks}
+            regimeSegments={regimeSegments}
+            vwapLineD={vwapLineD}
+            lineD={lineD}
           />
 
-          {/* Glowing White Price Trajectory Line */}
-          <path
-            d={lineD}
-            fill="none"
-            stroke="#ffffff"
-            strokeWidth="2.4"
-            strokeLinejoin="round"
-            strokeLinecap="round"
-            filter={`url(#white-glow-${uid})`}
+          <ServerExecutionMarkersLayer
+            uid={uid}
+            padLeft={padLeft}
+            padRight={padRight}
+            padTop={padTop}
+            svgWidth={svgWidth}
+            chartBottom={chartBottom}
+            markers={markers}
+            svgServerTradeMarkers={svgServerTradeMarkers}
+            hasAuthoritativeTradeOverlay={
+              svgServerTradeMarkers.length > 0 ||
+              serverTradesProp !== undefined ||
+              hasLoadedServerTrades
+            }
           />
-
-          {/* Pinned Intraday Trade Markers */}
-          {(svgServerTradeMarkers.length > 0 ? [] : markers).map((m) => {
-            if (m.x < padLeft - 20 || m.x > svgWidth - padRight + 20) return null;
-            const isCall = m.isCall;
-            const isPending = (m as any).isPending ?? false;
-            const isOpen = (m as any).isOpen ?? false;
-            const hasAuthoritativeTradeOverlay = svgServerTradeMarkers.length > 0 || serverTradesProp !== undefined || hasLoadedServerTrades;
-            if (hasAuthoritativeTradeOverlay) return null;
-            const showBadgeCallout = isPending || (isOpen && !hasAuthoritativeTradeOverlay);
-            const markerColor = isCall ? "#00F5D4" : "#FF2A55";
-            const excursionText = m.mfePoints >= 0.2 ? ` +$${m.mfePoints.toFixed(1)}` : "";
-            const badgeY = isCall
-              ? Math.min(chartBottom - 12, m.y + 26)
-              : Math.max(padTop + 14, m.y - 28);
-            const badgeWidth = isPending ? 116 : m.mfePoints >= 0.2 ? 104 : 88;
-
-            return (
-              <g key={m.id} className="cursor-pointer" opacity={isPending ? 0.8 : 1.0}>
-                {/* Visual Icon (Triangle + Status Glyph) */}
-                <g transform={`translate(${m.x.toFixed(1)}, ${m.y.toFixed(1)})`}>
-                  {isCall ? (
-                    <>
-                      <polygon
-                        points="0,-15 -6.5,-3 6.5,-3"
-                        fill={markerColor}
-                        filter={`url(#white-glow-${uid})`}
-                      />
-                      <path
-                        d="M -5 7 L -1.5 11 L 6 3"
-                        fill="none"
-                        stroke="#00F5D4"
-                        strokeWidth="2.2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                    </>
-                  ) : (
-                    <>
-                      <polygon
-                        points="0,15 -6.5,3 6.5,3"
-                        fill={markerColor}
-                        filter={`url(#white-glow-${uid})`}
-                      />
-                      <path
-                        d="M -5 -7 L -1.5 -11 L 6 -3"
-                        fill="none"
-                        stroke="#FF2A55"
-                        strokeWidth="2.2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                    </>
-                  )}
-                </g>
-
-                {/* Tactical Trade Badge Callout - Rendered strictly on the single active OPEN position */}
-                {showBadgeCallout && (
-                  <g transform={`translate(${m.x.toFixed(1)}, ${badgeY.toFixed(1)})`}>
-                    <rect
-                      x={-badgeWidth / 2}
-                      y={-10}
-                      width={badgeWidth}
-                      height={20}
-                      rx={4}
-                      fill="rgba(9, 13, 22, 0.92)"
-                      stroke={markerColor}
-                      strokeWidth={1.2}
-                      strokeDasharray={isPending ? "3 3" : undefined}
-                      filter={`url(#white-glow-${uid})`}
-                    />
-                    <text
-                      x={0}
-                      y={-0.5}
-                      textAnchor="middle"
-                      fill={markerColor}
-                      fontSize="8.5"
-                      fontWeight="800"
-                      fontFamily="monospace"
-                    >
-                      {isCall ? "▲ " : "▼ "}
-                      {m.label}
-                    </text>
-                    <text
-                      x={0}
-                      y={7.5}
-                      textAnchor="middle"
-                      fill="#ffffff"
-                      fontSize="7.5"
-                      fontWeight="700"
-                      fontFamily="monospace"
-                    >
-                      ${m.price.toFixed(2)}
-                      {excursionText && (
-                        <tspan fill={isCall ? "#00F5D4" : "#F59E0B"}>{excursionText}</tspan>
-                      )}
-                    </text>
-                  </g>
-                )}
-              </g>
-            );
-          })}
-
-          {/* Authoritative Server BTO / STC Execution Markers, Trajectory Line & De-Collided PnL Pill Badges */}
-          {(() => {
-            const occupiedSvgPills: Array<{ x: number; y: number; w: number; h: number }> = [];
-            const placeSvgPill = (x: number, rawY: number, w: number, h: number, preferUp: boolean): number => {
-              const minY = padTop + 2;
-              const maxY = chartBottom - h - 2;
-              const collides = (cy: number) =>
-                occupiedSvgPills.some(
-                  (r) => x < r.x + r.w + 3 && x + w + 3 > r.x && cy < r.y + r.h + 2 && cy + h + 2 > r.y
-                );
-              const clamped = Math.max(minY, Math.min(maxY, rawY));
-              if (!collides(clamped)) {
-                occupiedSvgPills.push({ x, y: clamped, w, h });
-                return clamped;
-              }
-              const step = h + 4;
-              for (let k = 1; k <= 6; k++) {
-                const first = Math.max(minY, Math.min(maxY, clamped + (preferUp ? -k : k) * step));
-                if (!collides(first)) {
-                  occupiedSvgPills.push({ x, y: first, w, h });
-                  return first;
-                }
-                const second = Math.max(minY, Math.min(maxY, clamped + (preferUp ? k : -k) * step));
-                if (!collides(second)) {
-                  occupiedSvgPills.push({ x, y: second, w, h });
-                  return second;
-                }
-              }
-              occupiedSvgPills.push({ x, y: clamped, w, h });
-              return clamped;
-            };
-            return svgServerTradeMarkers.map((st) => {
-            const isPut = st.contractType === "PUT";
-            const btoColor = isPut ? "#ef4444" : "#10b981";
-            const btoLabel = isPut ? "BTO PUT" : "BTO CALL";
-            const pnlPct = st.pnlOptionPct ?? 0;
-            const isProfit = pnlPct >= 0;
-            const stcColor = isProfit ? "#10b981" : "#ef4444";
-            const stcFill = isProfit
-              ? "rgba(16, 185, 129, 0.22)"
-              : "rgba(239, 68, 68, 0.22)";
-            const stcText = `STC ${pnlPct >= 0 ? "+" : ""}${Math.round(pnlPct)}%`;
-            const stcBadgeW = Math.max(86, stcText.length * 8.5 + 16);
-
-            const btoTipY = isPut
-              ? Math.max(padTop + 18, st.entryHighY - 6)
-              : Math.min(chartBottom - 18, st.entryLowY + 6);
-            const btoPillX = Math.max(padLeft + 2, Math.min(svgWidth - padRight - 62, st.entryX - 30));
-            const rawBtoPillY = isPut
-              ? Math.max(padTop + 2, btoTipY - 26)
-              : Math.min(chartBottom - 18, btoTipY + 12);
-            const btoPillY = placeSvgPill(btoPillX, rawBtoPillY, 60, 15, isPut);
-
-            const stcHasClearanceBelow = st.exitLowY + 22 <= chartBottom;
-            const stcTipY = isPut
-              ? stcHasClearanceBelow
-                ? st.exitLowY + 6
-                : Math.max(padTop + 20, st.exitHighY - 6)
-              : Math.max(padTop + 20, st.exitHighY - 6);
-            const rawBadgeX = st.exitX + 9;
-            const stcBadgeX =
-              rawBadgeX + stcBadgeW > svgWidth - padRight
-                ? Math.max(padLeft + 4, st.exitX - stcBadgeW - 6)
-                : rawBadgeX;
-            const rawStcBadgeY = isPut
-              ? stcHasClearanceBelow
-                ? Math.min(chartBottom - 20, stcTipY + 2)
-                : Math.max(padTop + 4, stcTipY - 20)
-              : Math.max(padTop + 4, stcTipY - 20);
-            const stcBadgeY = st.isClosed
-              ? placeSvgPill(stcBadgeX, rawStcBadgeY, stcBadgeW, 18, !isPut || !stcHasClearanceBelow)
-              : rawStcBadgeY;
-
-            return (
-              <g key={`srv-trade-${st.id}`}>
-                {/* Dotted Trajectory Connector Line */}
-                <line
-                  x1={st.entryX}
-                  y1={st.entryY}
-                  x2={st.exitX}
-                  y2={st.exitY}
-                  stroke={st.isClosed ? stcColor : btoColor}
-                  strokeWidth="1.75"
-                  strokeDasharray="4 4"
-                  opacity="0.82"
-                />
-                <circle cx={st.entryX} cy={st.entryY} r="3" fill={btoColor} />
-                {st.isClosed && (
-                  <circle cx={st.exitX} cy={st.exitY} r="3" fill={stcColor} />
-                )}
-
-                {/* BTO Entry Triangle & Label */}
-                {st.entryX >= padLeft - 20 && st.entryX <= svgWidth - padRight + 20 && (
-                  <g>
-                    <polygon
-                      points={
-                        isPut
-                          ? `${st.entryX},${btoTipY} ${st.entryX - 6.5},${btoTipY - 9.5} ${st.entryX + 6.5},${btoTipY - 9.5}`
-                          : `${st.entryX},${btoTipY} ${st.entryX - 6.5},${btoTipY + 9.5} ${st.entryX + 6.5},${btoTipY + 9.5}`
-                      }
-                      fill={btoColor}
-                      stroke="#ffffff"
-                      strokeWidth="1"
-                    />
-                    <rect
-                      x={btoPillX}
-                      y={btoPillY}
-                      width="60"
-                      height="15"
-                      rx="4"
-                      fill="rgba(15, 23, 42, 0.92)"
-                      stroke={btoColor}
-                      strokeWidth="1.2"
-                    />
-                    <text
-                      x={btoPillX + 30}
-                      y={btoPillY + 10.5}
-                      textAnchor="middle"
-                      fill={isPut ? "#fca5a5" : "#6ee7b7"}
-                      fontSize="9"
-                      fontWeight="bold"
-                      fontFamily="monospace"
-                    >
-                      {btoLabel}
-                    </text>
-                  </g>
-                )}
-
-                {/* STC Cover Triangle & Glowing PnL Pill Badge */}
-                {st.isClosed &&
-                  st.exitX >= padLeft - 20 &&
-                  st.exitX <= svgWidth - padRight + 20 && (
-                      <g>
-                        <polygon
-                          points={
-                            isPut
-                              ? `${st.exitX},${stcTipY} ${st.exitX - 6.5},${stcTipY + 9.5} ${st.exitX + 6.5},${stcTipY + 9.5}`
-                              : `${st.exitX},${stcTipY} ${st.exitX - 6.5},${stcTipY - 9.5} ${st.exitX + 6.5},${stcTipY - 9.5}`
-                          }
-                          fill={stcColor}
-                          stroke="#ffffff"
-                          strokeWidth="1"
-                        />
-                        <rect
-                          x={stcBadgeX}
-                          y={stcBadgeY}
-                          width={stcBadgeW}
-                          height="18"
-                          rx="5"
-                          fill="rgba(9, 13, 22, 0.9)"
-                        />
-                        <rect
-                          x={stcBadgeX}
-                          y={stcBadgeY}
-                          width={stcBadgeW}
-                          height="18"
-                          rx="5"
-                          fill={stcFill}
-                          stroke={stcColor}
-                          strokeWidth="1.4"
-                        />
-                        <text
-                          x={stcBadgeX + stcBadgeW / 2}
-                          y={stcBadgeY + 12.5}
-                          textAnchor="middle"
-                          fill={stcColor}
-                          fontSize="10"
-                          fontWeight="bold"
-                          fontFamily="monospace"
-                        >
-                          {stcText}
-                        </text>
-                      </g>
-                    )}
-              </g>
-            );
-          });
-          })()}
 
           {/* Active Curve Tip Marker (Dark Cockpit steady illumination — no infinite SVG animate) */}
           {latestPt && latestPt.baseX >= padLeft && latestPt.baseX <= padLeft + plotW + 2 && (
@@ -2339,63 +1935,18 @@ const GaiaCallPutBiasHudInner: React.FC<GaiaCallPutBiasHudProps> = ({
           </g>
 
           {/* Net Boundary Flux & Momentum Histogram */}
-          <g>
-            {/* Zero Axis */}
-            <line
-              x1={padLeft}
-              y1={histZeroY}
-              x2={padLeft + plotW}
-              y2={histZeroY}
-              stroke="rgba(255, 255, 255, 0.18)"
-              strokeWidth="1"
-            />
-
-            <text
-              x={padLeft}
-              y={histTop - 6}
-              fill="rgba(255, 255, 255, 0.5)"
-              fontSize="9"
-              fontFamily="monospace"
-              letterSpacing="0.15em"
-            >
-              BOUNDARY FLUX (J_NET / PE)
-            </text>
-
-            <g clipPath={`url(#plot-clip-${uid})`}>
-            {enrichedPoints.map((pt, i) => {
-              const rawSlotTs = Number((pt as any)?.ts ?? (pt as any)?.timestamp ?? (pt as any)?.startSec ?? 0);
-              const normSlotTs = rawSlotTs > 0 ? toEpochSec(rawSlotTs) : 0;
-              const latestActualRaw = enrichedPoints.length > 0 ? Number(enrichedPoints[enrichedPoints.length - 1]?.timestamp ?? 0) : 0;
-              const latestActualSec = latestActualRaw > 0 ? toEpochSec(latestActualRaw) : 0;
-              const nowSec = effectiveReplayTsSec > 0 ? effectiveReplayTsSec : Math.floor(Date.now() / 1000);
-              const slotIsFuture = normSlotTs > 0 && (normSlotTs > nowSec || (latestActualSec > 0 && normSlotTs > latestActualSec));
-              if (pt.baseX < padLeft || pt.baseX > padLeft + plotW + 2) return null;
-              const slotW = (plotW / Math.max(1, totalSessionSlots)) * currentXScale;
-              const barW = Math.max(2.4, slotW - 2.0);
-              const val = pt.histValue;
-              const barH = Math.max(2, Math.abs(val) * histHalfH);
-              const isPos = val >= 0;
-              const y = isPos ? histZeroY - barH : histZeroY;
-              const col = slotIsFuture ? "rgba(148, 163, 184, 0.25)" : isPos ? "#00F5D4" : "#FF2A55";
-              const isExtendedHours = pt.etMins < 570 || pt.etMins >= 960;
-              const baseOp = slotIsFuture ? 0.22 : Math.max(0.45, Math.min(0.95, 0.45 + Math.abs(val) * 0.5));
-              const op = !slotIsFuture && isExtendedHours ? Number((baseOp * 0.55).toFixed(2)) : baseOp;
-
-              return (
-                <rect
-                  key={`hist-${i}`}
-                  x={pt.baseX - barW / 2}
-                  y={y}
-                  width={barW}
-                  height={barH}
-                  rx="1"
-                  fill={col}
-                  fillOpacity={op}
-                />
-              );
-            })}
-            </g>
-          </g>
+          <FluxHistogramLayer
+            uid={uid}
+            padLeft={padLeft}
+            plotW={plotW}
+            histTop={histTop}
+            histZeroY={histZeroY}
+            histHalfH={histHalfH}
+            totalSessionSlots={totalSessionSlots}
+            currentXScale={currentXScale}
+            effectiveReplayTsSec={effectiveReplayTsSec}
+            points={enrichedPoints}
+          />
 
           {/* Interactive Laser Crosshair & Floating Exact Timestamp Badge */}
           {activePt && hoverIndex !== null && activePt.baseX >= padLeft && activePt.baseX <= svgWidth - padRight && (
@@ -2492,7 +2043,7 @@ const GaiaCallPutBiasHudInner: React.FC<GaiaCallPutBiasHudProps> = ({
       </div>
 
       {/* PRZM Bottom Deck: Call Log Ledger (LIVE | SHADOW) & Public Scoreboard */}
-      <PrzmCallLogDeck
+      <CallLogPanel
         signals={przmSignals}
         series={przmSeries}
         liveSpot={activeSpotPrice}

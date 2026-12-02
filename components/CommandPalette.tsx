@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useMemo, useRef } from "react";
+import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { useDashboardStore } from "@/store/useDashboardStore";
 import {
@@ -74,14 +74,14 @@ export function CommandPalette({
   const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const showToast = (msg: string, durationMs = 3500) => {
+  const showToast = useCallback((msg: string, durationMs = 3500) => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setToastMsg(msg);
     toastTimerRef.current = setTimeout(() => {
       toastTimerRef.current = null;
       setToastMsg(null);
     }, durationMs);
-  };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -90,23 +90,23 @@ export function CommandPalette({
     };
   }, []);
 
-  const openPalette = () => {
+  const openPalette = useCallback(() => {
     setIsOpen(true);
     setQuery("");
     setSelectedIndex(0);
-  };
+  }, []);
 
-  const closePalette = () => {
+  const closePalette = useCallback(() => {
     setIsOpen(false);
     setQuery("");
     onExternalClose?.();
-  };
+  }, [onExternalClose]);
 
   useEffect(() => {
     if (externalOpen) {
       openPalette();
     }
-  }, [externalOpen]);
+  }, [externalOpen, openPalette]);
 
   // Global Cmd+K / Ctrl+K listener
   useEffect(() => {
@@ -125,7 +125,7 @@ export function CommandPalette({
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen]);
+  }, [isOpen, openPalette, closePalette]);
 
   useEffect(() => {
     if (focusTimerRef.current) {
@@ -172,7 +172,7 @@ export function CommandPalette({
 
     prevKingRef.current = currentKing;
     prevZeroGammaRef.current = currentZg;
-  }, [kingNode.allExpKing, kingNode.filteredKing, gammaLevels?.zeroGamma, audioAlertsEnabled]);
+  }, [kingNode.allExpKing, kingNode.filteredKing, gammaLevels?.zeroGamma, audioAlertsEnabled, showToast]);
 
   // Cockpit acoustic alerts for BTO fill, STC exit, Stale feed, and 15:50-15:55 ET MOC warning
   useEffect(() => {
@@ -213,7 +213,7 @@ export function CommandPalette({
     prevActiveCountRef.current = activeCount;
     prevClosedCountRef.current = closedCount;
     prevStaleRef.current = isStaleSnapshot;
-  }, [serverActivePositions, serverClosedTrades, isStaleSnapshot, audioAlertsEnabled]);
+  }, [serverActivePositions, serverClosedTrades, isStaleSnapshot, audioAlertsEnabled, showToast]);
 
   // Compute live Dealer Hedging Flow Snapshot only when palette is open (avoids 800ms 491-strike idle work)
   const liveFlowSnapshot = useMemo(() => {
@@ -237,7 +237,7 @@ export function CommandPalette({
     });
   }, [isOpen, spotPrice, netMetrics.netGex, gammaLevels, kingNode, chainStrikes]);
 
-  const handleCopyBrief = () => {
+  const handleCopyBrief = useCallback(() => {
     const brief = formatInstitutionalDeskBrief({
       symbol: activeTicker,
       spot: spotPrice,
@@ -269,7 +269,22 @@ export function CommandPalette({
         showToast("Clipboard permission denied", 3200);
       }
     );
-  };
+  }, [
+    activeTicker,
+    spotPrice,
+    liveFlowSnapshot,
+    netMetrics.netGex,
+    netMetrics.netVex,
+    netMetrics.netDex,
+    kingNode.filteredKing,
+    kingNode.allExpKing,
+    gammaLevels?.callWall,
+    gammaLevels?.putWall,
+    gammaLevels?.zeroGamma,
+    expectedMoves?.daily?.em,
+    showToast,
+    closePalette,
+  ]);
 
   const commands = useMemo<CommandItem[]>(() => {
     const items: CommandItem[] = [
@@ -482,6 +497,9 @@ export function CommandPalette({
     setFilters,
     fetchOptionsChain,
     toggleUiMode,
+    closePalette,
+    handleCopyBrief,
+    setAudioAlertsMuted,
   ]);
 
   const filteredCommands = useMemo(() => {

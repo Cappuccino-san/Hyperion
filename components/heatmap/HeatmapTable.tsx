@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import * as ToggleGroup from "@radix-ui/react-toggle-group";
 import {
   ColumnDef,
@@ -15,8 +16,19 @@ import {
 } from "@/store/useDashboardStore";
 import { cn } from "@/lib/utils";
 import { Crosshair, Crown, Download, Pin, Share2, X } from "lucide-react";
-import { Surface3DView } from "./Surface3DView";
 import { formatExposure } from "@/lib/optionsExposure";
+
+const Surface3DView = dynamic(
+  () => import("./Surface3DView").then((m) => m.Surface3DView),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="flex h-[560px] items-center justify-center rounded-xl border border-white/10 bg-[#0b0d17] font-mono text-xs text-slate-400">
+        Initializing WebGL 3D Gamma Surface…
+      </div>
+    ),
+  }
+);
 
 export interface ExpirationColMeta {
   id: string;
@@ -522,6 +534,7 @@ export function HeatmapTable() {
     pickedDateCol,
     metric,
     emHorizons,
+    expectedMoves?.daily?.em,
   ]);
 
   const globalMaxAbs = useMemo(() => {
@@ -764,7 +777,6 @@ export function HeatmapTable() {
     globalMaxAbs,
     activeKingColId,
     cellMode,
-    metric,
     spotPrice,
     topFiveCellKeys,
     pinnedCellKey,

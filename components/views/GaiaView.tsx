@@ -2,7 +2,6 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useDashboardStore } from "@/store/useDashboardStore";
-import { computeIntradayExpiryYears, normPDF } from "@/lib/optionsExposure";
 import {
   computeCanonicalPdeSeries,
   FlowGammaVwapSnapshot,
@@ -13,9 +12,19 @@ import {
 import {
   GaiaCallPutBiasHud,
 } from "@/components/gaia/GaiaCallPutBiasHud";
+import { GAIA_CHART_RIGHT_AXIS_WIDTH } from "@/components/gaia/constants";
+import { computeNicePriceTicks } from "@/components/gaia/math/labelCollision";
 import {
-  etMinutesOfDay,
-  getSessionBoundsEt,
+  buildLiveGaiaDataset,
+  getCandleEtMinutes,
+  type ExpFilterMode,
+  type ExposureMode,
+} from "@/components/gaia/math/gaiaDatasetBuilder";
+import { GaiaControlHeader } from "@/components/gaia/GaiaControlHeader";
+import { GaiaPreChartTelemetryStrip } from "@/components/gaia/GaiaPreChartTelemetryStrip";
+import { GaiaMtfDivergenceStrip } from "@/components/gaia/GaiaMtfDivergenceStrip";
+import { useGaiaLivePolling } from "@/components/gaia/useGaiaLivePolling";
+import {
   getTodayEt,
   toEpochSec,
 } from "@/lib/gaiaSessionGuards";
@@ -25,10 +34,7 @@ import type {
   GaiaExpirationInfo,
   GaiaIntradayCandle,
   GaiaLivePayload,
-  GaiaMtfRow,
-  GaiaPivotSignal,
   GaiaSessionOption,
-  GaiaStrikeExpBucket,
 } from "@/app/api/gaia/route";
 import { cn } from "@/lib/utils";
 import {
@@ -38,647 +44,7 @@ import {
   type ServerTradesState,
 } from "@/components/chart/TradeExecutionMarkersOverlay";
 
-type ExposureMode = "GEX" | "VEX" | "Combined";
-type ExpFilterMode = "ALL" | "NEXT" | "WEEK" | string; // string for specific MM-DD date
-
-interface StrikeExposureColumn {
-  netGexB: number; // in Billions ($B)
-  kingStrike: number;
-  kingConcPct: number;
-  allExpKingStrike: number;
-  allExpKingConcPct: number;
-  filteredKingStrike: number;
-  filteredKingConcPct: number;
-  bookCenter: number;
-  strikeValues: Record<number, number>; // value in Millions ($M)
-  strikeGexValues?: Record<number, number>;
-  strikeVexValues?: Record<number, number>;
-  topLevels: { strike: number; valueM: number }[];
-}
-
-interface ComputedGaiaViewData {
-  ticker: string;
-  sessionDate: string;
-  bookLabel: string;
-  priorClose: number;
-  sigma1Move: number;
-  sigma2Move: number;
-  yMin: number;
-  yMax: number;
-  yAxisTicks: number[];
-  visibleStrikes: number[];
-  candles: GaiaIntradayCandle[];
-  columnsByBar: StrikeExposureColumn[];
-  pivotSignals5m: GaiaPivotSignal[];
-  mtfByBar: GaiaMtfRow[];
-}
-
-function formatBookLevelValue(valueM: number): string {
-  const absM = Math.abs(valueM);
-  const sign = valueM < 0 ? "-" : "+";
-  if (absM >= 1000) {
-    return `${sign}${(absM / 1000).toFixed(2)}B`;
-  }
-  return `${sign}${absM.toFixed(2)}M`;
-}
-
-function formatPct(pct: number): string {
-  return `${Number(pct.toFixed(1))}`;
-}
-
-function computeNicePriceTicks(
-  min: number,
-  max: number,
-  targetCount = 5
-): number[] {
-  const span = max - min;
-  if (span <= 0) return [min];
-  const rawStep = span / (targetCount - 1);
-  const magnitude = Math.pow(10, Math.floor(Math.log10(rawStep)));
-  const normalized = rawStep / magnitude;
-  let niceStepNorm = 1;
-  if (normalized > 1.2 && normalized <= 2.2) niceStepNorm = 2;
-  else if (normalized > 2.2 && normalized <= 3.8) niceStepNorm = 2.5;
-  else if (normalized > 3.8 && normalized <= 7.0) niceStepNorm = 5;
-  else if (normalized > 7.0) niceStepNorm = 10;
-  const niceStep = niceStepNorm * magnitude;
-
-  const firstTick = Math.ceil((min - 0.0001) / niceStep) * niceStep;
-  const ticks: number[] = [];
-  for (let t = firstTick; t <= max + niceStep * 0.001; t += niceStep) {
-    ticks.push(Number(t.toFixed(2)));
-  }
-  if (ticks.length >= 3) return ticks;
-  const step = span / 4;
-  return [0, 1, 2, 3, 4]
-    .map((i) => Number((max - i * step).toFixed(2)))
-    .reverse();
-}
-
-interface PreparedGaiaBucket {
-  strike: number;
-  logStrike: number;
-  inActive: boolean;
-  inNextExp: boolean;
-  hasCall: boolean;
-  hasPut: boolean;
-  callOiScale: number;
-  putOiScale: number;
-  callInvIvSqrtT: number;
-  callDriftT: number;
-  callInvIvSqrtTVex: number;
-  callIvSqrtTVex: number;
-  callVexDriftT: number;
-  callInvIv: number;
-  callDiscountQ: number;
-  putInvIvSqrtT: number;
-  putDriftT: number;
-  putInvIvSqrtTVex: number;
-  putIvSqrtTVex: number;
-  putVexDriftT: number;
-  putInvIv: number;
-  putDiscountQ: number;
-}
-
-function prepareGaiaBucket(
-  bucket: GaiaStrikeExpBucket,
-  inActive: boolean,
-  inNextExp: boolean
-): PreparedGaiaBucket | null {
-  if (bucket.callOI <= 0 && bucket.putOI <= 0) return null;
-  const days = bucket.dteDays;
-  const T = computeIntradayExpiryYears(days);
-  const sqrtT = Math.sqrt(T);
-  const T_vex = Math.max(1 / 365, (days + 0.5) / 365);
-  const sqrtT_vex = Math.sqrt(T_vex);
-  const discountQ_vex = Math.exp(-0.012 * T_vex);
-
-  const hasCall = bucket.callOI > 0;
-  const callIv = hasCall ? Math.max(0.02, Math.min(3.5, bucket.callIv)) : 0.2;
-  const hasPut = bucket.putOI > 0;
-  const putIv = hasPut ? Math.max(0.02, Math.min(3.5, bucket.putIv)) : 0.2;
-
-  return {
-    strike: bucket.strike,
-    logStrike: Math.log(Math.max(1e-4, bucket.strike)),
-    inActive,
-    inNextExp,
-    hasCall,
-    hasPut,
-    callOiScale: (bucket.callOI * 100 * 0.01) / 1e6,
-    putOiScale: (bucket.putOI * 100 * 0.01) / 1e6,
-    callInvIvSqrtT: 1 / (callIv * sqrtT),
-    callDriftT: (0.046 + 0.5 * callIv * callIv) * T,
-    callInvIvSqrtTVex: 1 / (callIv * sqrtT_vex),
-    callIvSqrtTVex: callIv * sqrtT_vex,
-    callVexDriftT: (0.045 - 0.012 + 0.5 * callIv * callIv) * T_vex,
-    callInvIv: 1 / callIv,
-    callDiscountQ: discountQ_vex,
-    putInvIvSqrtT: 1 / (putIv * sqrtT),
-    putDriftT: (0.046 + 0.5 * putIv * putIv) * T,
-    putInvIvSqrtTVex: 1 / (putIv * sqrtT_vex),
-    putIvSqrtTVex: putIv * sqrtT_vex,
-    putVexDriftT: (0.045 - 0.012 + 0.5 * putIv * putIv) * T_vex,
-    putInvIv: 1 / putIv,
-    putDiscountQ: discountQ_vex,
-  };
-}
-
-function evaluatePreparedBucketDual(
-  spot: number,
-  logSpot: number,
-  p: PreparedGaiaBucket
-): { netGexM: number; netVexM: number } {
-  const rawLogMoneyness = logSpot - p.logStrike;
-  const logMoneyness = rawLogMoneyness > -9.210340371976182 ? rawLogMoneyness : -9.210340371976182;
-
-  let callGexM = 0;
-  let callVexM = 0;
-  if (p.hasCall) {
-    const d1 = (logMoneyness + p.callDriftT) * p.callInvIvSqrtT;
-    const pdf = normPDF(d1);
-    const gammaSpot = pdf * p.callInvIvSqrtT; // gamma * spot
-    const d1v = (logMoneyness + p.callVexDriftT) * p.callInvIvSqrtTVex;
-    const d2v = d1v - p.callIvSqrtTVex;
-    const vanna = -p.callDiscountQ * normPDF(d1v) * (d2v * p.callInvIv);
-    callGexM = p.callOiScale * gammaSpot * spot;
-    callVexM = p.callOiScale * vanna * spot;
-  }
-
-  let putGexM = 0;
-  let putVexM = 0;
-  if (p.hasPut) {
-    const d1 = (logMoneyness + p.putDriftT) * p.putInvIvSqrtT;
-    const pdf = normPDF(d1);
-    const gammaSpot = pdf * p.putInvIvSqrtT;
-    const d1v = (logMoneyness + p.putVexDriftT) * p.putInvIvSqrtTVex;
-    const d2v = d1v - p.putIvSqrtTVex;
-    const vanna = -p.putDiscountQ * normPDF(d1v) * (d2v * p.putInvIv);
-    putGexM = p.putOiScale * gammaSpot * spot;
-    putVexM = p.putOiScale * vanna * spot;
-  }
-
-  return {
-    netGexM: callGexM - putGexM,
-    netVexM: callVexM - putVexM,
-  };
-}
-
-function evaluateBucketExposureM(
-  spot: number,
-  bucket: GaiaStrikeExpBucket,
-  mode: ExposureMode
-): number {
-  const prep = prepareGaiaBucket(bucket, true, false);
-  if (!prep) return 0;
-  const { netGexM, netVexM } = evaluatePreparedBucketDual(
-    spot,
-    Math.log(Math.max(1e-4, spot)),
-    prep
-  );
-  if (mode === "GEX") return netGexM;
-  if (mode === "VEX") return netVexM;
-  return netGexM + netVexM;
-}
-
-const GAIA_CLIENT_HM_24_FMT = new Intl.DateTimeFormat("en-US", {
-  timeZone: "America/New_York",
-  hour: "2-digit",
-  minute: "2-digit",
-  hourCycle: "h23",
-});
-
-const GAIA_CLIENT_TIME_12_FMT = new Intl.DateTimeFormat("en-US", {
-  timeZone: "America/New_York",
-  hour: "numeric",
-  minute: "2-digit",
-  hour12: true,
-});
-
-function formatClientEtTimeLabel(tsSec: number): string {
-  return GAIA_CLIENT_TIME_12_FMT.format(new Date(tsSec * 1000));
-}
-
-function getCandleEtMinutes(c: { timestamp?: number; timeLabel?: string }): number | null {
-  if (typeof c.timestamp === "number" && c.timestamp > 0) {
-    const epochMs = c.timestamp > 1e11 ? c.timestamp : c.timestamp * 1000;
-    try {
-      const parts = GAIA_CLIENT_HM_24_FMT.formatToParts(new Date(epochMs));
-      const h = Number(parts.find((p) => p.type === "hour")?.value ?? NaN);
-      const m = Number(parts.find((p) => p.type === "minute")?.value ?? NaN);
-      if (Number.isFinite(h) && Number.isFinite(m)) return (h % 24) * 60 + m;
-    } catch {}
-  }
-  if (c.timeLabel) {
-    const match = c.timeLabel.match(/(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?/i);
-    if (match) {
-      let h = parseInt(match[1], 10);
-      const m = match[2] ? parseInt(match[2], 10) : 0;
-      const ampm = (match[3] || "").toUpperCase();
-      if (ampm === "PM" && h < 12) h += 12;
-      if (ampm === "AM" && h === 12) h = 0;
-      return h * 60 + m;
-    }
-  }
-  return null;
-}
-
-/**
- * Closed-bar Black-Scholes column cache: prevents 800ms live ticks on the active candle
- * from re-evaluating ~150 closed historical bars x 5,700+ buckets on every tick (~99% CPU reduction).
- */
-let closedBarColumnsCache: {
-  key: string;
-  columns: StrikeExposureColumn[];
-  extraStrikes: number[];
-} | null = null;
-
-/**
- * Computes the complete Gaia chart view dataset strictly from the live API payload.
- */
-function buildLiveGaiaDataset(
-  payload: GaiaLivePayload,
-  exposureMode: ExposureMode,
-  expFilter: ExpFilterMode
-): ComputedGaiaViewData {
-  const {
-    ticker,
-    sessionDate,
-    bookLabel,
-    priorClose,
-    sigma1Move,
-    sigma2Move,
-    candles,
-    pivotSignals5m,
-    mtfByBar,
-    expirations,
-    optionBuckets,
-  } = payload;
-
-  // Filter live option buckets by the selected expiration filter
-  const nextExpIso = expirations[0]?.isoDate ?? "";
-  const weekIsoSet = new Set(
-    expirations.filter((e) => e.isThisWeek).map((e) => e.isoDate)
-  );
-
-  const filteredBuckets = optionBuckets.filter((b) => {
-    if (expFilter === "ALL") return true;
-    if (expFilter === "NEXT") return b.expiration === nextExpIso;
-    if (expFilter === "WEEK") {
-      return weekIsoSet.size > 0
-        ? weekIsoSet.has(b.expiration)
-        : b.expiration === nextExpIso;
-    }
-    return b.dateLabel === expFilter || b.expiration === expFilter;
-  });
-
-  const activeBuckets =
-    filteredBuckets.length > 0 ? filteredBuckets : optionBuckets;
-  const nextExpBuckets =
-    nextExpIso.length > 0
-      ? optionBuckets.filter((b) => b.expiration === nextExpIso)
-      : activeBuckets;
-
-  // Compute y-domain bounds from live session candles and ±2σ Expected-Move Cone
-  const candleHighs = candles.map((c) => c.high);
-  const candleLows = candles.map((c) => c.low);
-  const maValues = candles.map((c) => c.sma5d);
-
-  const minChartRef = Math.min(
-    ...candleLows,
-    priorClose - sigma2Move
-  );
-  const maxChartRef = Math.max(
-    ...candleHighs,
-    ...maValues,
-    priorClose + sigma2Move
-  );
-
-  // Pre-calculate All-Exp King and Filtered King at spot to guarantee both are encompassed in the vertical price window
-  const preScanSpot = payload.spotPrice || priorClose;
-  const preScanAllTotals = new Map<number, number>();
-  for (const b of optionBuckets) {
-    const v = evaluateBucketExposureM(preScanSpot, b, exposureMode);
-    preScanAllTotals.set(b.strike, (preScanAllTotals.get(b.strike) ?? 0) + v);
-  }
-  let preScanAllKing = preScanSpot;
-  let maxAllAbs = -1;
-  for (const [s, v] of Array.from(preScanAllTotals.entries())) {
-    if (Math.abs(v) > maxAllAbs) {
-      maxAllAbs = Math.abs(v);
-      preScanAllKing = s;
-    }
-  }
-
-  const preScanFilteredTotals = new Map<number, number>();
-  const bucketsForPreScan = expFilter === "ALL" && nextExpBuckets.length > 0 ? nextExpBuckets : activeBuckets;
-  for (const b of bucketsForPreScan) {
-    const v = evaluateBucketExposureM(preScanSpot, b, exposureMode);
-    preScanFilteredTotals.set(b.strike, (preScanFilteredTotals.get(b.strike) ?? 0) + v);
-  }
-  let preScanFilteredKing = preScanAllKing;
-  let maxFilteredAbs = -1;
-  for (const [s, v] of Array.from(preScanFilteredTotals.entries())) {
-    if (Math.abs(v) > maxFilteredAbs) {
-      maxFilteredAbs = Math.abs(v);
-      preScanFilteredKing = s;
-    }
-  }
-
-  const chartBoundMin = Math.min(minChartRef, preScanAllKing, preScanFilteredKing);
-  const chartBoundMax = Math.max(maxChartRef, preScanAllKing, preScanFilteredKing);
-
-  // Extract all live option strikes within the visible vertical price window
-  const allUniqueStrikesDesc = Array.from(
-    new Set(optionBuckets.map((b) => b.strike))
-  ).sort((a, b) => b - a);
-
-  const mustIncludeStrikes = new Set<number>(
-    [preScanAllKing, preScanFilteredKing].filter((s) => s > 0)
-  );
-  const inWindowStrikes = allUniqueStrikesDesc.filter(
-    (s) =>
-      (s >= chartBoundMin - sigma1Move * 0.35 &&
-        s <= chartBoundMax + sigma1Move * 0.35) ||
-      mustIncludeStrikes.has(s)
-  );
-
-  const baseVisibleStrikes =
-    inWindowStrikes.length >= 5
-      ? inWindowStrikes
-      : allUniqueStrikesDesc.slice(0, 25);
-
-  const visibleStrikeSet = new Set(baseVisibleStrikes);
-
-  const isLatestSession =
-    payload.sessions.length === 0 ||
-    sessionDate === payload.sessions[0].isoDate;
-
-  const activeBucketSet = new Set(activeBuckets);
-  const nextExpBucketSet = new Set(nextExpBuckets);
-  const preparedAll: PreparedGaiaBucket[] = [];
-  for (const b of optionBuckets) {
-    const p = prepareGaiaBucket(b, activeBucketSet.has(b), nextExpBucketSet.has(b));
-    if (p) preparedAll.push(p);
-  }
-
-  const closedCacheKey =
-    candles.length >= 2
-      ? `${ticker}|${sessionDate}|${exposureMode}|${expFilter}|${optionBuckets.length}|${candles.length}|${candles[0]?.timestamp ?? 0}|${candles[candles.length - 2]?.timestamp ?? 0}|${candles[candles.length - 2]?.close ?? 0}|${baseVisibleStrikes.length}|${baseVisibleStrikes[0] ?? 0}`
-      : "";
-  const canReuseClosedBars =
-    closedCacheKey.length > 0 &&
-    closedBarColumnsCache !== null &&
-    closedBarColumnsCache.key === closedCacheKey &&
-    closedBarColumnsCache.columns.length === candles.length - 1;
-  if (canReuseClosedBars && closedBarColumnsCache) {
-    for (const s of closedBarColumnsCache.extraStrikes) {
-      visibleStrikeSet.add(s);
-    }
-  }
-
-  // Evaluate Black-Scholes exposure in a single pass across prepared buckets per bar
-  const columnsByBar: StrikeExposureColumn[] = candles.map((candle, idx) => {
-    if (canReuseClosedBars && idx < candles.length - 1 && closedBarColumnsCache) {
-      return closedBarColumnsCache.columns[idx];
-    }
-    const spot =
-      isLatestSession && idx === candles.length - 1
-        ? (candle.close > 0 ? candle.close : payload.spotPrice)
-        : candle.close;
-    const logSpot = Math.log(Math.max(1e-4, spot));
-
-    const allExpStrikeTotals = new Map<number, number>();
-    const strikeTotals = expFilter === "ALL" ? allExpStrikeTotals : new Map<number, number>();
-    const strikeGexTotals = new Map<number, number>();
-    const strikeVexTotals = new Map<number, number>();
-    const nextExpTotals = expFilter === "ALL" && nextExpBuckets.length > 0 ? new Map<number, number>() : null;
-
-    for (let i = 0; i < preparedAll.length; i++) {
-      const prep = preparedAll[i];
-      const { netGexM, netVexM } = evaluatePreparedBucketDual(spot, logSpot, prep);
-      const valM =
-        exposureMode === "GEX"
-          ? netGexM
-          : exposureMode === "VEX"
-          ? netVexM
-          : netGexM + netVexM;
-
-      allExpStrikeTotals.set(
-        prep.strike,
-        (allExpStrikeTotals.get(prep.strike) ?? 0) + valM
-      );
-
-      if (expFilter === "ALL" || prep.inActive) {
-        strikeGexTotals.set(
-          prep.strike,
-          (strikeGexTotals.get(prep.strike) ?? 0) + netGexM
-        );
-        strikeVexTotals.set(
-          prep.strike,
-          (strikeVexTotals.get(prep.strike) ?? 0) + netVexM
-        );
-      }
-
-      if (expFilter !== "ALL" && prep.inActive) {
-        strikeTotals.set(
-          prep.strike,
-          (strikeTotals.get(prep.strike) ?? 0) + valM
-        );
-      }
-
-      if (nextExpTotals && prep.inNextExp) {
-        nextExpTotals.set(
-          prep.strike,
-          (nextExpTotals.get(prep.strike) ?? 0) + valM
-        );
-      }
-    }
-
-    let totalAllExpAbsBoardM = 0;
-    const rankedAllExp: { strike: number; valueM: number }[] = [];
-    for (const [strike, valM] of Array.from(allExpStrikeTotals.entries())) {
-      const rounded = Number(valM.toFixed(2));
-      totalAllExpAbsBoardM += Math.abs(valM);
-      rankedAllExp.push({ strike, valueM: rounded });
-    }
-    rankedAllExp.sort((a, b) => Math.abs(b.valueM) - Math.abs(a.valueM));
-    const allExpKingStrike =
-      rankedAllExp[0]?.strike ??
-      baseVisibleStrikes[baseVisibleStrikes.length - 1] ??
-      Math.round(spot);
-    const allExpKingAbsM = Math.abs(rankedAllExp[0]?.valueM ?? 0);
-    const allExpKingConcPct =
-      totalAllExpAbsBoardM > 0
-        ? Number(((allExpKingAbsM / totalAllExpAbsBoardM) * 100).toFixed(1))
-        : 0;
-
-    let totalNetM = 0;
-    let totalAbsBoardM = 0;
-    const rankedFiltered: { strike: number; valueM: number }[] = [];
-    const strikeValues: Record<number, number> = {};
-    const strikeGexValues: Record<number, number> = {};
-    const strikeVexValues: Record<number, number> = {};
-
-    for (const [strike, valM] of Array.from(strikeTotals.entries())) {
-      const rounded = Number(valM.toFixed(2));
-      totalNetM += valM;
-      totalAbsBoardM += Math.abs(valM);
-      rankedFiltered.push({ strike, valueM: rounded });
-      if (visibleStrikeSet.has(strike)) {
-        strikeValues[strike] = rounded;
-      }
-    }
-
-    for (const [strike, valM] of Array.from(strikeGexTotals.entries())) {
-      if (visibleStrikeSet.has(strike)) {
-        strikeGexValues[strike] = Number(valM.toFixed(2));
-      }
-    }
-    for (const [strike, valM] of Array.from(strikeVexTotals.entries())) {
-      if (visibleStrikeSet.has(strike)) {
-        strikeVexValues[strike] = Number(valM.toFixed(2));
-      }
-    }
-
-    rankedFiltered.sort((a, b) => Math.abs(b.valueM) - Math.abs(a.valueM));
-    const topLevels = rankedFiltered.slice(0, 3);
-    let filteredKingStrike =
-      topLevels[0]?.strike ??
-      baseVisibleStrikes[baseVisibleStrikes.length - 1] ??
-      Math.round(spot);
-    let filteredKingAbsM = Math.abs(topLevels[0]?.valueM ?? 0);
-    let filteredKingConcPct =
-      totalAbsBoardM > 0
-        ? Number(((filteredKingAbsM / totalAbsBoardM) * 100).toFixed(1))
-        : 0;
-
-    // When viewing All-Exp, also compute the Tactical 0DTE/Next-Exp King so the chart always shows the nearest expiration magnet alongside All-Exp King
-    if (nextExpTotals) {
-      let nextExpAbsBoardM = 0;
-      let bestNextStrike = allExpKingStrike;
-      let bestNextAbsM = -1;
-      for (const [strike, valM] of Array.from(nextExpTotals.entries())) {
-        const absM = Math.abs(valM);
-        nextExpAbsBoardM += absM;
-        if (absM > bestNextAbsM) {
-          bestNextAbsM = absM;
-          bestNextStrike = strike;
-        }
-      }
-      if (bestNextAbsM > 0) {
-        filteredKingStrike = bestNextStrike;
-        filteredKingAbsM = bestNextAbsM;
-        filteredKingConcPct =
-          nextExpAbsBoardM > 0
-            ? Number(((bestNextAbsM / nextExpAbsBoardM) * 100).toFixed(1))
-            : 0;
-      }
-    }
-
-    const kingStrike =
-      expFilter === "ALL" ? allExpKingStrike : filteredKingStrike;
-    const kingConcPct =
-      expFilter === "ALL" ? allExpKingConcPct : filteredKingConcPct;
-
-    // Ensure both King strikes are included in strikeValues & visibleStrikeSet
-    if (strikeValues[filteredKingStrike] === undefined) {
-      const filtVal = strikeTotals.get(filteredKingStrike) ?? 0;
-      strikeValues[filteredKingStrike] = Number(filtVal.toFixed(2));
-      visibleStrikeSet.add(filteredKingStrike);
-    }
-    if (rankedAllExp[0] && strikeValues[allExpKingStrike] === undefined) {
-      const allKingInFiltered = strikeTotals.get(allExpKingStrike) ?? 0;
-      strikeValues[allExpKingStrike] = Number(allKingInFiltered.toFixed(2));
-      visibleStrikeSet.add(allExpKingStrike);
-    }
-
-    // Exposure-weighted Book Center across visible strikes
-    let weightedStrikeSum = 0;
-    let absWeightTotal = 0;
-    for (const s of Array.from(visibleStrikeSet)) {
-      const absExp = Math.abs(strikeValues[s] ?? 0);
-      weightedStrikeSum += s * absExp;
-      absWeightTotal += absExp;
-    }
-    const bookCenter =
-      absWeightTotal > 0
-        ? Number((weightedStrikeSum / absWeightTotal).toFixed(2))
-        : Number(spot.toFixed(2));
-
-    return {
-      netGexB: Number((totalNetM / 1000).toFixed(2)),
-      kingStrike,
-      kingConcPct,
-      allExpKingStrike,
-      allExpKingConcPct,
-      filteredKingStrike,
-      filteredKingConcPct,
-      bookCenter,
-      strikeValues,
-      strikeGexValues,
-      strikeVexValues,
-      topLevels,
-    };
-  });
-
-  if (closedCacheKey.length > 0 && columnsByBar.length >= 2) {
-    const baseSet = new Set(baseVisibleStrikes);
-    const extraStrikes = Array.from(visibleStrikeSet).filter((s) => !baseSet.has(s));
-    closedBarColumnsCache = {
-      key: closedCacheKey,
-      columns: columnsByBar.slice(0, columnsByBar.length - 1),
-      extraStrikes,
-    };
-  }
-
-  const visibleStrikes = Array.from(visibleStrikeSet).sort((a, b) => b - a);
-
-  // Include visible strikes, candles, both King strikes, and full ±2σ Expected-Move Cone bounds + padding
-  const lastCol = columnsByBar[columnsByBar.length - 1];
-  const allExpKingFinal = lastCol?.allExpKingStrike ?? priorClose;
-  const filteredKingFinal = lastCol?.filteredKingStrike ?? priorClose;
-  const allDomainPrices = [
-    ...visibleStrikes,
-    ...candleHighs,
-    ...candleLows,
-    ...maValues,
-    priorClose - sigma2Move,
-    priorClose + sigma2Move,
-    allExpKingFinal,
-    filteredKingFinal,
-  ];
-  const minPrice = Math.min(...allDomainPrices);
-  const maxPrice = Math.max(...allDomainPrices);
-  const padPts = Math.max(Math.max(0.05, priorClose * 0.002), (maxPrice - minPrice) * 0.06);
-  const yMin = Number((minPrice - padPts).toFixed(2));
-  const yMax = Number((maxPrice + padPts).toFixed(2));
-
-  // 5 evenly spaced right-axis price ticks across the visible domain
-  const tickTop = maxPrice - padPts * 0.55;
-  const tickBot = minPrice + padPts * 0.95;
-  const tickStep = (tickTop - tickBot) / 4;
-  const yAxisTicks = [0, 1, 2, 3, 4].map((idx) =>
-    Number((tickTop - idx * tickStep).toFixed(2))
-  );
-
-  return {
-    ticker,
-    sessionDate,
-    bookLabel,
-    priorClose,
-    sigma1Move,
-    sigma2Move,
-    yMin,
-    yMax,
-    yAxisTicks,
-    visibleStrikes,
-    candles,
-    columnsByBar,
-    pivotSignals5m,
-    mtfByBar,
-  };
-}
+const CHART_RIGHT_AXIS_WIDTH = GAIA_CHART_RIGHT_AXIS_WIDTH;
 
 export function GaiaView() {
   const storeTicker = useDashboardStore((state) => state.activeTicker);
@@ -744,7 +110,6 @@ export function GaiaView() {
 
   // Chart Layout Metrics (Unified constants across canvas draw & pointer projection)
   const CHART_PAD_LEFT = 24;
-  const CHART_RIGHT_AXIS_WIDTH = 116;
   const CHART_PAD_TOP = 18;
   const CHART_PAD_BOTTOM = 32;
 
@@ -795,7 +160,6 @@ export function GaiaView() {
   const isReplayingRef = useRef<boolean>(false);
   const isReplayFrozenRef = useRef<boolean>(false);
   const prevStoreTickerRef = useRef<string>(storeTicker);
-  const urlSyncDoneRef = useRef<boolean>(false);
   useEffect(() => { isReplayingRef.current = isReplaying; }, [isReplaying]);
   useEffect(() => { isReplayFrozenRef.current = isReplayFrozen; }, [isReplayFrozen]);
   const syncTickerUrlParam = useCallback((sym: string) => {
@@ -861,10 +225,6 @@ export function GaiaView() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [canvasWidth, setCanvasWidth] = useState<number>(1016);
-  const gaiaAbortRef = useRef<AbortController | null>(null);
-  const gaiaReqSeqRef = useRef<number>(0);
-  const gaiaInFlightRef = useRef<boolean>(false);
-  const gaiaInFlightSinceRef = useRef<number>(0);
   const hoverRafRef = useRef<number | null>(null);
   const pendingHoverRef = useRef<{
     cursor: { x: number; y: number } | null;
@@ -873,300 +233,11 @@ export function GaiaView() {
 
   useEffect(() => {
     return () => {
-      gaiaAbortRef.current?.abort();
-      gaiaInFlightRef.current = false;
       if (hoverRafRef.current !== null && typeof window !== "undefined") {
         window.cancelAnimationFrame(hoverRafRef.current);
       }
     };
   }, []);
-
-  // Normalize selectedSessionIso: if it equals today's ET date (or latest live session), treat as live ("")
-  useEffect(() => {
-    if (!selectedSessionIso) return;
-    const latestIso = livePayload?.sessions?.[0]?.isoDate;
-    if (selectedSessionIso === getTodayEt() || (latestIso && selectedSessionIso === latestIso)) {
-      setSelectedSessionIso("");
-    }
-  }, [selectedSessionIso, livePayload?.sessions]);
-
-  // 1-second active bar countdown clock during live RTH so right-axis price pill stays continuously live
-  useEffect(() => {
-    if (isHistoricalOrReplay || !effectiveRthOpen) return;
-    const id = setInterval(() => {
-      setBarClockTick((n) => (n + 1) % 3600);
-    }, 1000);
-    return () => clearInterval(id);
-  }, [isHistoricalOrReplay, effectiveRthOpen]);
-
-  const fetchLiveGaia = useCallback(
-    async (tickerSymbol: string, sessionIso?: string, sHour: number = startHour, silent: boolean = false) => {
-      const nowMs = Date.now();
-      if (
-        silent &&
-        gaiaInFlightRef.current &&
-        nowMs - gaiaInFlightSinceRef.current < 12_000
-      ) {
-        return;
-      }
-      gaiaAbortRef.current?.abort();
-      const controller = new AbortController();
-      const fetchTimeout = setTimeout(() => controller.abort(), 12_000);
-      gaiaAbortRef.current = controller;
-      gaiaInFlightRef.current = true;
-      gaiaInFlightSinceRef.current = nowMs;
-      const reqSeq = ++gaiaReqSeqRef.current;
-      if (!silent) {
-        setIsLoading(true);
-      }
-      setErrorMsg(null);
-      try {
-        const qs = new URLSearchParams({
-          ticker: tickerSymbol,
-          start: String(sHour),
-        });
-        const cleanSession =
-          sessionIso && sessionIso !== getTodayEt() ? sessionIso : "";
-        if (cleanSession) qs.set("session", cleanSession);
-        const res = await fetch(`/api/gaia?${qs.toString()}`, {
-          cache: "no-store",
-          signal: controller.signal,
-        });
-        const data = await res.json();
-        if (!res.ok || data?.error) {
-          throw new Error(data?.error ?? `HTTP ${res.status}`);
-        }
-        if (controller.signal.aborted || reqSeq !== gaiaReqSeqRef.current) return;
-        const payload = data as GaiaLivePayload;
-        setLivePayload(payload);
-        if (!isReplayingRef.current && !isReplayFrozenRef.current) {
-          const winStart = sHour === 0 ? 0 : sHour === 7 ? 420 : sHour === 8 ? 480 : 570;
-          const winEnd = sHour === 0 ? 1440 : 1020;
-          let lastAllowed = payload.candles.length - 1;
-          for (let i = payload.candles.length - 1; i >= 0; i--) {
-            const m = getCandleEtMinutes(payload.candles[i]);
-            if (m !== null && m >= winStart && m <= winEnd) {
-              lastAllowed = i;
-              break;
-            }
-          }
-          setActiveBarIndex(Math.max(0, lastAllowed));
-          setHoverBarIndex(null);
-        }
-      } catch (err) {
-        if (controller.signal.aborted || reqSeq !== gaiaReqSeqRef.current) return;
-        if (!silent) {
-          const msg =
-            err instanceof Error
-              ? err.message
-              : "Live market feed unavailable";
-          setErrorMsg(msg);
-        }
-      } finally {
-        clearTimeout(fetchTimeout);
-        if (reqSeq === gaiaReqSeqRef.current) {
-          gaiaInFlightRef.current = false;
-          setIsLoading(false);
-        }
-      }
-    },
-    [startHour]
-  );
-
-  // Browser back/forward ?ticker= URL sync
-  useEffect(() => {
-    const handlePopState = () => {
-      const urlTicker = new URLSearchParams(window.location.search)
-        .get("ticker")
-        ?.trim()
-        .toUpperCase();
-      if (urlTicker && urlTicker !== loadedTicker) {
-        prevStoreTickerRef.current = urlTicker;
-        setTickerInput(urlTicker);
-        setLoadedTicker(urlTicker);
-        setStoreTicker(urlTicker);
-        setLivePayload(null);
-        isReplayingRef.current = false;
-        setIsReplaying(false);
-        isReplayFrozenRef.current = false;
-        setIsReplayFrozen(false);
-        setSelectedSessionIso("");
-        resetViewportTo24H();
-      }
-    };
-    window.addEventListener("popstate", handlePopState);
-    return () => window.removeEventListener("popstate", handlePopState);
-  }, [loadedTicker, setStoreTicker, resetViewportTo24H]);
-
-  // Initial load and sync when global store ticker changes externally
-  useEffect(() => {
-    if (storeTicker !== prevStoreTickerRef.current) {
-      prevStoreTickerRef.current = storeTicker;
-      if (storeTicker && storeTicker !== loadedTicker) {
-        setTickerInput(storeTicker);
-        setLoadedTicker(storeTicker);
-        setLivePayload(null);
-        setSelectedSessionIso("");
-        isReplayingRef.current = false;
-        setIsReplaying(false);
-        isReplayFrozenRef.current = false;
-        setIsReplayFrozen(false);
-        resetViewportTo24H();
-        syncTickerUrlParam(storeTicker);
-      }
-    }
-  }, [storeTicker, loadedTicker, syncTickerUrlParam, resetViewportTo24H]);
-
-  useEffect(() => {
-    if (!urlSyncDoneRef.current && typeof window !== "undefined") {
-      urlSyncDoneRef.current = true;
-      const urlTicker = new URLSearchParams(window.location.search)
-        .get("ticker")
-        ?.trim()
-        .toUpperCase();
-      if (urlTicker && urlTicker !== loadedTicker) {
-        prevStoreTickerRef.current = urlTicker;
-        setTickerInput(urlTicker);
-        setLoadedTicker(urlTicker);
-        setStoreTicker(urlTicker);
-        setLivePayload(null);
-        isReplayingRef.current = false;
-        setIsReplaying(false);
-        isReplayFrozenRef.current = false;
-        setIsReplayFrozen(false);
-        setSelectedSessionIso("");
-        return;
-      }
-      syncTickerUrlParam(loadedTicker);
-    }
-    fetchLiveGaia(loadedTicker, isHistoricalSession ? selectedSessionIso : "", startHour, false);
-  }, [loadedTicker, isHistoricalSession, selectedSessionIso, startHour, fetchLiveGaia, setStoreTicker, syncTickerUrlParam]);
-
-  useEffect(() => {
-    if (!isReplaying && !isReplayFrozen && !isHistoricalSession) {
-      const pollMs = effectiveRthOpen === false ? 45_000 : 8_000;
-      const runSilentPoll = () => {
-        if (
-          !isReplayingRef.current &&
-          !isReplayFrozenRef.current &&
-          (typeof document === "undefined" || document.visibilityState === "visible")
-        ) {
-          void fetchLiveGaia(loadedTicker, "", startHour, true);
-        }
-      };
-      const liveInterval = setInterval(runSilentPoll, pollMs);
-      const onVisibilityOrFocus = () => {
-        if (typeof document === "undefined" || document.visibilityState === "visible") {
-          runSilentPoll();
-        }
-      };
-      if (typeof document !== "undefined") {
-        document.addEventListener("visibilitychange", onVisibilityOrFocus);
-      }
-      if (typeof window !== "undefined") {
-        window.addEventListener("focus", onVisibilityOrFocus);
-      }
-      return () => {
-        clearInterval(liveInterval);
-        if (typeof document !== "undefined") {
-          document.removeEventListener("visibilitychange", onVisibilityOrFocus);
-        }
-        if (typeof window !== "undefined") {
-          window.removeEventListener("focus", onVisibilityOrFocus);
-        }
-      };
-    }
-  }, [loadedTicker, isHistoricalSession, startHour, isReplaying, isReplayFrozen, effectiveRthOpen, fetchLiveGaia]);
-
-  // Instant 800ms tick reactivity for GaiaView livePayload spot, right-axis pill & forming 5m candle strictly during active RTH
-  useEffect(() => {
-    if (
-      effectiveRthOpen !== true ||
-      !liveTickPrice ||
-      liveTickPrice <= 0 ||
-      isReplaying ||
-      isReplayFrozen ||
-      isHistoricalSession
-    ) {
-      return;
-    }
-    if (storeTicker.toUpperCase() !== loadedTicker.toUpperCase()) return;
-    let nextNewBarIdx: number | null = null;
-    setLivePayload((prev) => {
-      if (
-        !prev ||
-        prev.ticker.toUpperCase() !== loadedTicker.toUpperCase() ||
-        isReplayingRef.current ||
-        isReplayFrozenRef.current
-      ) {
-        return prev;
-      }
-      const candles = prev.candles;
-      if (!candles || candles.length === 0) return prev;
-      const lastCandle = candles[candles.length - 1];
-      const relDiff = Math.abs(liveTickPrice - lastCandle.close) / Math.max(1, lastCandle.close);
-      if (relDiff > 0.05) return prev;
-
-      const nowSec = Math.floor(Date.now() / 1000);
-      const curBucketSec = Math.floor(nowSec / 300) * 300;
-      const lastTsSec = lastCandle.timestamp > 0 ? toEpochSec(lastCandle.timestamp) : 0;
-      const lastBucketSec = lastTsSec > 0 ? Math.floor(lastTsSec / 300) * 300 : 0;
-      const etMins = etMinutesOfDay(nowSec);
-      const bounds = getSessionBoundsEt(getTodayEt());
-
-      if (
-        lastBucketSec > 0 &&
-        curBucketSec > lastBucketSec &&
-        curBucketSec - lastBucketSec <= 900 &&
-        etMins >= bounds.rthOpenMins &&
-        etMins < bounds.rthCloseMins
-      ) {
-        const liveP = Number(liveTickPrice.toFixed(2));
-        const rolledBar: GaiaIntradayCandle = {
-          ...lastCandle,
-          index: candles.length,
-          timestamp: curBucketSec,
-          timeLabel: formatClientEtTimeLabel(curBucketSec),
-          open: liveP,
-          high: liveP,
-          low: liveP,
-          close: liveP,
-        };
-        const updatedCandles = [...candles, rolledBar];
-        nextNewBarIdx = updatedCandles.length - 1;
-        return {
-          ...prev,
-          spotPrice: liveP,
-          candles: updatedCandles,
-        };
-      }
-
-      if (
-        Math.abs(liveTickPrice - lastCandle.close) < 1e-6 &&
-        lastCandle.high >= liveTickPrice &&
-        lastCandle.low <= liveTickPrice &&
-        Math.abs((prev.spotPrice ?? 0) - liveTickPrice) < 1e-6
-      ) {
-        return prev;
-      }
-
-      const updatedCandles = [...candles];
-      const last = { ...updatedCandles[updatedCandles.length - 1] };
-      last.close = liveTickPrice;
-      last.high = Math.max(last.high, liveTickPrice);
-      last.low = Math.min(last.low, liveTickPrice);
-      updatedCandles[updatedCandles.length - 1] = last;
-
-      return {
-        ...prev,
-        spotPrice: liveTickPrice,
-        candles: updatedCandles,
-      };
-    });
-    if (nextNewBarIdx !== null && !isReplayingRef.current && !isReplayFrozenRef.current) {
-      setActiveBarIndex(nextNewBarIdx);
-    }
-  }, [liveTickPrice, liveTickCount, effectiveRthOpen, isReplaying, isReplayFrozen, isHistoricalSession, storeTicker, loadedTicker]);
 
   // Observe chart container width for responsive high-DPI canvas rendering
   useEffect(() => {
@@ -1245,47 +316,40 @@ export function GaiaView() {
     return fallback && /^\d{4}-\d{2}-\d{2}$/.test(fallback) ? fallback : undefined;
   }, [dataset?.candles, dataset?.sessionDate, selectedSessionIso, livePayload?.sessionDate]);
 
-  // Historical Session Trade Signals Hook (live session uses GlobalMarketDataSync store state)
-  useEffect(() => {
-    if (!isHistoricalSession) {
-      setServerTrades({ activePositions: {}, closedPositions: [], alerts: [], loaded: false });
-      setHistoricalSupervisorPolicy(null);
-      return;
-    }
-    if (isReplaying || isReplayFrozen) return;
-    let isMounted = true;
-    const controller = new AbortController();
-    async function fetchSignals() {
-      try {
-        const dateParam = chartSessionDate ? `&date=${encodeURIComponent(chartSessionDate)}` : "";
-        const res = await fetch(
-          `/api/signals?ticker=${encodeURIComponent(loadedTicker)}${dateParam}`,
-          {
-            cache: "no-store",
-            signal: controller.signal,
-          }
-        );
-        if (!res.ok) return;
-        const data = await res.json();
-        if (isMounted && !controller.signal.aborted && data) {
-          setServerTrades({
-            activePositions: data.activePositions || {},
-            closedPositions: data.closedPositions || [],
-            alerts: data.alerts || [],
-            loaded: true,
-          });
-          setHistoricalSupervisorPolicy(data.supervisorPolicy ?? null);
-        }
-      } catch {
-        // Silent fallback
-      }
-    }
-    void fetchSignals();
-    return () => {
-      isMounted = false;
-      controller.abort();
-    };
-  }, [loadedTicker, chartSessionDate, isHistoricalSession, isReplaying, isReplayFrozen]);
+  const { fetchLiveGaia } = useGaiaLivePolling({
+    storeTicker,
+    setStoreTicker,
+    loadedTicker,
+    setLoadedTicker,
+    setTickerInput,
+    selectedSessionIso,
+    setSelectedSessionIso,
+    livePayload,
+    setLivePayload,
+    setIsLoading,
+    setErrorMsg,
+    setActiveBarIndex,
+    setHoverBarIndex,
+    startHour,
+    isReplaying,
+    setIsReplaying,
+    isReplayFrozen,
+    setIsReplayFrozen,
+    isReplayingRef,
+    isReplayFrozenRef,
+    prevStoreTickerRef,
+    isHistoricalSession,
+    isHistoricalOrReplay,
+    effectiveRthOpen,
+    liveTickPrice,
+    liveTickCount,
+    chartSessionDate,
+    setBarClockTick,
+    setServerTrades,
+    setHistoricalSupervisorPolicy,
+    resetViewportTo24H,
+    syncTickerUrlParam,
+  });
 
   const flowVwapPoints = useMemo<FlowGammaVwapSnapshot[]>(() => {
     if (!dataset?.candles || dataset.candles.length === 0) return [];
@@ -1813,7 +877,7 @@ export function GaiaView() {
           : "crosshair";
 
   const safeActiveIdx = dataset ? Math.max(minBarIdx, Math.min(activeBarIndex, maxBarIdx, dataset.candles.length - 1)) : 0;
-  const getCurrentBarCountdownStr = (): string => {
+  const getCurrentBarCountdownStr = useCallback((): string => {
     if (isHistoricalOrReplay) {
       const barLabel = dataset?.candles[safeActiveIdx]?.timeLabel;
       return barLabel ? barLabel.replace(/\s*ET$/i, "") : "REPLAY";
@@ -1826,7 +890,7 @@ export function GaiaView() {
     const m = Math.floor(rem / 60);
     const s = rem % 60;
     return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-  };
+  }, [isHistoricalOrReplay, dataset, safeActiveIdx, effectiveRthOpen]);
   const displayBarIdx =
     hoverBarIndex !== null
       ? Math.min(safeActiveIdx, hoverBarIndex)
@@ -3158,6 +2222,11 @@ export function GaiaView() {
     isHistoricalOrReplay,
     barClockTick,
     effectiveRthOpen,
+    dragMode,
+    getCurrentBarCountdownStr,
+    isDragging,
+    isNearDivider,
+    loadedTicker,
   ]);
 
   const isSma34Bullish = activeCandle
@@ -3167,553 +2236,114 @@ export function GaiaView() {
 
   return (
     <div className="space-y-3.5 pb-4">
-      {/* 2A. Section Title & Scheme Selector */}
-      <div className="space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-3">
-            <h1 className="text-xl font-bold text-white tracking-tight">Gaia</h1>
-
-            {/* Scheme Selector: Ice (Skylit) vs Polarity (GEX/VEX) */}
-            <div className="bg-[#101520] border border-[#1e2638] rounded-xl p-0.5 flex items-center gap-0.5">
-              <button
-                type="button"
-                onClick={() => setAtlasPalette("ice")}
-                className={cn(
-                  "px-3 py-1 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5",
-                  atlasPalette === "ice"
-                    ? "bg-gradient-to-r from-teal-500/25 via-sky-500/20 to-indigo-500/25 border border-teal-400/60 text-white font-bold shadow-[0_0_10px_rgba(45,212,191,0.2)]"
-                    : "text-slate-400 hover:text-white"
-                )}
-              >
-                <span>❄ Ice (Skylit)</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setAtlasPalette("polarity")}
-                className={cn(
-                  "px-3 py-1 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5",
-                  atlasPalette === "polarity"
-                    ? "bg-gradient-to-r from-teal-500/25 via-sky-500/20 to-indigo-500/25 border border-teal-400/60 text-white font-bold shadow-[0_0_10px_rgba(45,212,191,0.2)]"
-                    : "text-slate-400 hover:text-white"
-                )}
-              >
-                <span>⚡ Polarity (GEX/VEX)</span>
-              </button>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setGuideExpanded((prev) => !prev)}
-            className="text-xs font-bold text-[#38bdf8] hover:text-sky-300 transition cursor-pointer flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#101520] border border-[#1e2638]"
-          >
-            <span>? How to read Gaia</span>
-          </button>
-        </div>
-
-        {guideExpanded && (
-          <div className="bg-[#101520] border border-[#1e2638] rounded-xl px-4 pb-4 pt-3 grid grid-cols-1 md:grid-cols-[165px_1fr] gap-y-2.5 gap-x-4 text-xs leading-relaxed">
-            <div className="font-bold text-white">Candles &amp; Flow VWAP</div>
-            <div className="text-slate-300">
-              Regular session (09:30–16:00 ET, or 13:00 ET on NYSE half-days) in causal 5-minute candles overlaid with Spectral PDE Flow-VWAP, dynamic &plusmn;1&sigma;/&plusmn;2&sigma; dispersion bands, and 5m SMA(34).
-            </div>
-
-            <div className="font-bold text-white">Right-Gutter GEX/VEX</div>
-            <div className="text-slate-300">
-              The right-hand outlook gutter renders live horizontal strike exposure bars (<span className="text-cyan-300 font-semibold">+GEX/+VEX</span> in cyan, <span className="text-purple-300 font-semibold">-GEX/-VEX</span> in purple, <span className="text-amber-300 font-semibold">King</span> in gold) inside the dashed &plusmn;1&sigma; daily Expected-Move bracket.
-            </div>
-
-            <div className="font-bold text-white">MTF Divergence</div>
-            <div className="text-slate-300">
-              Non-repainting 3-left / 3-right pivot confirmation on SPY, QQQ, SPXW, and IWM:{" "}
-              <span className="text-[#22c55e] font-bold">BULL</span> when price prints a lower low while both RSI(14) and MACD(12,26,9) histogram print higher lows;{" "}
-              <span className="text-[#ef4444] font-bold">BEAR</span> on a higher high with lower highs on both oscillators.
-            </div>
-
-            <div className="font-bold text-white">Execution Markers</div>
-            <div className="text-slate-300">
-              Authoritative server <span className="text-emerald-300 font-semibold">BTO</span> / <span className="text-amber-300 font-semibold">STC</span> markers reflect Paper/Shadow single-contract sniper entries (09:35–14:30 ET) and mandatory 15:55 ET (12:55 ET half-day) MOC exits.
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* 2B. Session Context & Ticker Loader Bar */}
-      <div className="space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 font-mono">
-          <span>
-            {dataset
-              ? `${dataset.ticker} · ${dataset.sessionDate} · ${dataset.bookLabel}`
-              : `${loadedTicker} · loading live session...`}
-          </span>
-          {sessionOptions.length > 0 && (
-            <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-400">
-              <span>Session:</span>
-              <select
-                aria-label="Select trading session"
-                value={selectedSessionIso || livePayload?.sessionDate || ""}
-                onChange={(e) => handleSessionChange(e.target.value)}
-                className="bg-[#101520] border border-[#1e2638] rounded-md px-2 py-0.5 text-[11px] font-mono text-slate-300 focus:outline-none focus:border-[#38bdf8]"
-              >
-                {sessionOptions.map((s) => (
-                  <option key={s.isoDate} value={s.isoDate}>
-                    {s.isoDate}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-        </div>
-
-        <form
-          onSubmit={handleLoadTicker}
-          className="bg-[#101520] border border-[#1e2638] rounded-xl p-1.5 flex items-center justify-between"
-        >
-          <input
-            type="text"
-            value={tickerInput}
-            onChange={(e) => setTickerInput(e.target.value.toUpperCase())}
-            placeholder="SPY"
-            aria-label="Ticker symbol"
-            className="bg-transparent text-white font-bold text-sm px-3 py-1 focus:outline-none flex-1 uppercase font-sans"
-          />
-          <button
-            type="submit"
-            disabled={
-              isLoading &&
-              (tickerInput.trim().toUpperCase() || "SPY") === loadedTicker
-            }
-            className="bg-gradient-to-r from-[#38bdf8] to-[#818cf8] text-[#090d16] font-bold text-xs px-5 py-2 rounded-lg hover:opacity-95 transition cursor-pointer disabled:opacity-50"
-          >
-            {isLoading &&
-            (tickerInput.trim().toUpperCase() || "SPY") === loadedTicker
-              ? "Loading..."
-              : "Load"}
-          </button>
-        </form>
-      </div>
-
-      {/* 2C. Horizontal Pill Filter Toolbar */}
-      <div className="flex flex-wrap items-center gap-2">
-        {/* 1. Exposure Mode Group */}
-        <div className="bg-[#151b28] border border-[#232d42] rounded-full p-1 flex items-center gap-1">
-          {(["GEX", "VEX", "Combined"] as const).map((mode) => {
-            const active = exposureMode === mode;
-            return (
-              <button
-                key={mode}
-                type="button"
-                onClick={() => setExposureMode(mode)}
-                className={cn(
-                  "px-3.5 py-1 text-xs rounded-full transition cursor-pointer",
-                  active
-                    ? "bg-gradient-to-r from-[#38bdf8] to-[#818cf8] text-[#090d16] font-bold"
-                    : "text-slate-300 hover:text-white"
-                )}
-              >
-                {mode}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* 2. Expiration Filter Group */}
-        <div className="bg-[#151b28] border border-[#232d42] rounded-full p-1 flex items-center gap-1">
-          {[
-            { id: "ALL", label: "All exp" },
-            { id: "NEXT", label: nextExpPillLabel },
-            { id: "WEEK", label: "This week" },
-          ].map((item) => {
-            const active = expFilter === item.id && selectedDateExp === "";
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  setSelectedDateExp("");
-                  setExpFilter(item.id);
-                }}
-                className={cn(
-                  "px-3.5 py-1 text-xs rounded-full transition cursor-pointer",
-                  active
-                    ? "bg-gradient-to-r from-[#38bdf8] to-[#818cf8] text-[#090d16] font-bold"
-                    : "text-slate-300 hover:text-white"
-                )}
-              >
-                {item.label}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* 3. Date Dropdown Pill */}
-        <div className="relative inline-flex items-center">
-          <select
-            aria-label="Filter by expiration date"
-            value={selectedDateExp}
-            onChange={(e) => {
-              const val = e.target.value;
-              setSelectedDateExp(val);
-              if (val) {
-                setExpFilter(val);
-              } else {
-                setExpFilter("ALL");
-              }
-            }}
-            className={cn(
-              "appearance-none bg-[#151b28] border border-[#232d42] rounded-full pl-3.5 pr-7 py-1.5 text-xs cursor-pointer focus:outline-none",
-              selectedDateExp
-                ? "text-[#38bdf8] font-bold border-[#38bdf8]/60"
-                : "text-slate-200 hover:text-white"
-            )}
-          >
-            <option value="">Date</option>
-            {expirationOptions.map((exp) => (
-              <option key={exp.isoDate} value={exp.dateLabel}>
-                {exp.dateLabel}
-              </option>
-            ))}
-          </select>
-          <span className="pointer-events-none absolute right-2.5 text-[10px] text-slate-400">
-            ▾
-          </span>
-        </div>
-
-        {/* Session start locked to 9:30 AM RTH */}
-
-        {/* Flux Focus Viewport Mode Toggle (Benchmark Image 1 Style) */}
-        <button
-          type="button"
-          onClick={() => {
-            setFluxFocusMode((prev) => {
-              const next = !prev;
-              setDividerRatio(next ? 0.88 : 0.65);
-              return next;
-            });
-          }}
-          className={cn(
-            "rounded-full px-3 py-1.5 text-xs font-mono font-bold tracking-wider transition border cursor-pointer flex items-center gap-1.5",
-            fluxFocusMode
-              ? "bg-amber-500/20 text-amber-300 border-amber-400/50 shadow-[0_0_10px_rgba(245,158,11,0.25)]"
-              : "bg-[#151b28] text-slate-400 border-[#232d42] hover:text-white"
-          )}
-          title="Toggle Full-Width Flux Corridor (88% Price Action Space) vs Expanded Outlook Cone"
-        >
-          <span className={cn("w-2 h-2 rounded-full", fluxFocusMode ? "bg-amber-400 animate-pulse" : "bg-slate-500")} />
-          {fluxFocusMode ? "⚡ FLUX CORRIDOR: 88%" : "OUTLOOK CONE: EXPANDED"}
-        </button>
-
-        {/* 6. RTH Corridor (9:30-4:00) & Reset View Pills */}
-        <button
-          type="button"
-          onClick={() => {
-            const canvasW = canvasRef.current?.clientWidth || 1050;
-            const totalPlotW = Math.max(200, canvasW - CHART_PAD_LEFT - CHART_RIGHT_AXIS_WIDTH);
-            const dividerX = Math.round(CHART_PAD_LEFT + totalPlotW * dividerRatio);
-            const approxSessionW = dividerX - CHART_PAD_LEFT;
-            const axisStartMins = startHour === 0 ? 0 : startHour === 7 ? 420 : startHour === 8 ? 480 : 570;
-            const axisEndMins = startHour === 0 ? 1440 : 1020;
-            const totalSlots = Math.round((axisEndMins - axisStartMins) / 5);
-            const rthOpenSlot = Math.max(0, (570 - axisStartMins) / 5);
-            const paddedRthSlots = 82; // 78 RTH bars (9:30-4:00) + 2-slot symmetric margin
-            const nextXScale = Math.min(4.0, totalSlots / paddedRthSlots);
-            const nextStepX = (approxSessionW / totalSlots) * nextXScale;
-            const nextXPan = 2 * nextStepX - rthOpenSlot * nextStepX;
-            setXScale(nextXScale);
-            setXPanOffset(nextXPan);
-            setYScale(1.0);
-            setYPanOffset(0);
-          }}
-          title="Frame exact 9:30 AM – 4:00 PM ET RTH corridor between boundary lines"
-          className="bg-[#151b28] border border-[#2dd4bf]/45 text-[#2dd4bf] hover:bg-[#2dd4bf]/15 rounded-full px-3.5 py-1.5 text-xs font-mono font-bold transition cursor-pointer"
-        >
-          RTH (9:30-4:00)
-        </button>
-
-        {/* 6b. Reset View Pill */}
-        <button
-          type="button"
-          onClick={handleResetView}
-          className="bg-[#151b28] border border-[#232d42] text-slate-300 hover:text-white rounded-full px-3.5 py-1.5 text-xs transition cursor-pointer"
-        >
-          Reset view
-        </button>
-
-        {/* Auto Width Reset Pill (appears when width or divider is customized) */}
-        {(chartWidth !== null || dividerRatio !== (fluxFocusMode ? 0.88 : 0.76) || Math.abs(xScale - 1.0) > 1e-3 || Math.abs(xPanOffset) > 1e-3 || startHour !== 9) && (
-          <button
-            type="button"
-            onClick={() => {
-              setChartWidth(null);
-              setDividerRatio(fluxFocusMode ? 0.88 : 0.76);
-              resetViewportTo24H();
-            }}
-            title="Reset horizontal width and divider back to default"
-            className="bg-cyan-500/20 border border-cyan-400/50 text-cyan-300 hover:bg-cyan-500/30 rounded-full px-3.5 py-1.5 text-xs font-bold transition cursor-pointer"
-          >
-            Auto Width (100%)
-          </button>
-        )}
-
-        {/* 7. Window Scope Presets (Focus | Tactical | Cone 2σ) */}
-        <div className="bg-[#151b28] border border-[#232d42] rounded-full p-1 flex items-center gap-1 font-mono text-xs">
-          <button
-            type="button"
-            onClick={() => {
-              setScopePreset("focus");
-              setYScale(1.0);
-              setYPanOffset(0);
-            }}
-            title="Focus: Tight view centered on intraday candle action"
-            className={cn(
-              "px-3 py-1 text-xs rounded-full transition cursor-pointer font-bold",
-              scopePreset === "focus"
-                ? "bg-gradient-to-r from-[#38bdf8] to-[#818cf8] text-[#090d16]"
-                : "text-slate-300 hover:text-white"
-            )}
-          >
-            Focus
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setScopePreset("tactical");
-              setYScale(1.0);
-              setYPanOffset(0);
-            }}
-            title="Tactical: Intraday candles + 1σ expected-move range"
-            className={cn(
-              "px-3 py-1 text-xs rounded-full transition cursor-pointer font-bold",
-              scopePreset === "tactical"
-                ? "bg-gradient-to-r from-[#38bdf8] to-[#818cf8] text-[#090d16]"
-                : "text-slate-300 hover:text-white"
-            )}
-          >
-            Tactical (1σ)
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setScopePreset("cone");
-              setYScale(1.0);
-              setYPanOffset(0);
-            }}
-            title="Cone: Full options board with ±2σ expected-move cone"
-            className={cn(
-              "px-3 py-1 text-xs rounded-full transition cursor-pointer font-bold",
-              scopePreset === "cone"
-                ? "bg-gradient-to-r from-[#38bdf8] to-[#818cf8] text-[#090d16]"
-                : "text-slate-300 hover:text-white"
-            )}
-          >
-            Cone (2σ)
-          </button>
-        </div>
-
-        {/* 7. Zoom & Scale Adjustments */}
-        <div className="flex items-center gap-0.5 bg-[#151b28] border border-[#232d42] rounded-full p-0.5 font-mono text-xs">
-          <button
-            type="button"
-            onClick={() => setYScale((s) => Math.max(0.2, s * 0.82))}
-            title="Zoom Out (Expand Price Range)"
-            className="w-6 h-6 flex items-center justify-center rounded-full text-slate-300 hover:text-white hover:bg-white/10 transition cursor-pointer font-bold"
-          >
-            −
-          </button>
-          <button
-            type="button"
-            onClick={handleResetZoom}
-            title="Auto-Fit / Reset Zoom Scale (Double-click canvas)"
-            className={cn(
-              "px-2.5 py-0.5 rounded-full text-[11px] font-bold transition cursor-pointer",
-              Math.abs(yScale - 1.0) > 1e-3 || Math.abs(yPanOffset) > 1e-3 || Math.abs(xScale - 1.0) > 1e-3 || Math.abs(xPanOffset) > 1e-3 || startHour !== 9
-                ? "bg-cyan-500/20 text-cyan-300 border border-cyan-400/40"
-                : "text-slate-400 hover:text-white"
-            )}
-          >
-            {(yScale * 100).toFixed(0)}%
-          </button>
-          <button
-            type="button"
-            onClick={() => setYScale((s) => Math.min(10.0, s * 1.22))}
-            title="Zoom In (Focus on Candlesticks)"
-            className="w-6 h-6 flex items-center justify-center rounded-full text-slate-300 hover:text-white hover:bg-white/10 transition cursor-pointer font-bold"
-          >
-            +
-          </button>
-        </div>
-      </div>
-
-      {/* Error State if Live Feed Fails */}
-      {errorMsg && (
-        <div className="bg-red-950/40 border border-red-500/40 rounded-xl px-4 py-3 text-xs text-red-200 flex items-center justify-between">
-          <span>{errorMsg}</span>
-          <button
-            type="button"
-            onClick={() => fetchLiveGaia(loadedTicker, selectedSessionIso)}
-            className="px-3 py-1 rounded-md bg-red-500/20 hover:bg-red-500/30 text-red-100 font-semibold cursor-pointer"
-          >
-            Retry Live Feed
-          </button>
-        </div>
-      )}
+      <GaiaControlHeader
+        atlasPalette={atlasPalette}
+        onAtlasPaletteChange={setAtlasPalette}
+        guideExpanded={guideExpanded}
+        onToggleGuide={() => setGuideExpanded((prev) => !prev)}
+        sessionHeaderText={
+          dataset
+            ? `${dataset.ticker} · ${dataset.sessionDate} · ${dataset.bookLabel}`
+            : `${loadedTicker} · loading live session...`
+        }
+        sessionOptions={sessionOptions}
+        selectedSessionValue={selectedSessionIso || livePayload?.sessionDate || ""}
+        onSessionChange={handleSessionChange}
+        tickerInput={tickerInput}
+        onTickerInputChange={setTickerInput}
+        loadedTicker={loadedTicker}
+        isLoading={isLoading}
+        onLoadTicker={handleLoadTicker}
+        exposureMode={exposureMode}
+        onExposureModeChange={setExposureMode}
+        expFilter={expFilter}
+        nextExpPillLabel={nextExpPillLabel}
+        selectedDateExp={selectedDateExp}
+        expirationOptions={expirationOptions}
+        onSelectExpPill={(id) => {
+          setSelectedDateExp("");
+          setExpFilter(id);
+        }}
+        onSelectDateExp={(val) => {
+          setSelectedDateExp(val);
+          setExpFilter(val || "ALL");
+        }}
+        fluxFocusMode={fluxFocusMode}
+        onToggleFluxFocusMode={() => {
+          setFluxFocusMode((prev) => {
+            const next = !prev;
+            setDividerRatio(next ? 0.88 : 0.65);
+            return next;
+          });
+        }}
+        onFrameRthCorridor={() => {
+          const canvasW = canvasRef.current?.clientWidth || 1050;
+          const totalPlotW = Math.max(200, canvasW - CHART_PAD_LEFT - CHART_RIGHT_AXIS_WIDTH);
+          const dividerX = Math.round(CHART_PAD_LEFT + totalPlotW * dividerRatio);
+          const approxSessionW = dividerX - CHART_PAD_LEFT;
+          const axisStartMins = startHour === 0 ? 0 : startHour === 7 ? 420 : startHour === 8 ? 480 : 570;
+          const axisEndMins = startHour === 0 ? 1440 : 1020;
+          const totalSlots = Math.round((axisEndMins - axisStartMins) / 5);
+          const rthOpenSlot = Math.max(0, (570 - axisStartMins) / 5);
+          const paddedRthSlots = 82; // 78 RTH bars (9:30-4:00) + 2-slot symmetric margin
+          const nextXScale = Math.min(4.0, totalSlots / paddedRthSlots);
+          const nextStepX = (approxSessionW / totalSlots) * nextXScale;
+          const nextXPan = 2 * nextStepX - rthOpenSlot * nextStepX;
+          setXScale(nextXScale);
+          setXPanOffset(nextXPan);
+          setYScale(1.0);
+          setYPanOffset(0);
+        }}
+        onResetView={handleResetView}
+        showAutoWidthReset={
+          chartWidth !== null ||
+          dividerRatio !== (fluxFocusMode ? 0.88 : 0.76) ||
+          Math.abs(xScale - 1.0) > 1e-3 ||
+          Math.abs(xPanOffset) > 1e-3 ||
+          startHour !== 9
+        }
+        onAutoWidthReset={() => {
+          setChartWidth(null);
+          setDividerRatio(fluxFocusMode ? 0.88 : 0.76);
+          resetViewportTo24H();
+        }}
+        scopePreset={scopePreset}
+        onSelectScopePreset={(preset) => {
+          setScopePreset(preset);
+          setYScale(1.0);
+          setYPanOffset(0);
+        }}
+        yScale={yScale}
+        isZoomedOrPanned={
+          Math.abs(yScale - 1.0) > 1e-3 ||
+          Math.abs(yPanOffset) > 1e-3 ||
+          Math.abs(xScale - 1.0) > 1e-3 ||
+          Math.abs(xPanOffset) > 1e-3 ||
+          startHour !== 9
+        }
+        onZoomOut={() => setYScale((s) => Math.max(0.2, s * 0.82))}
+        onResetZoom={handleResetZoom}
+        onZoomIn={() => setYScale((s) => Math.min(10.0, s * 1.22))}
+        errorMsg={errorMsg}
+        onRetryLiveFeed={() => fetchLiveGaia(loadedTicker, selectedSessionIso)}
+      />
 
       {/* 2D. Pre-Chart Telemetry & Legend Strip */}
-      {dataset && activeCandle && activeBookCol && (() => {
-        const headerBookCol = structuralBookCol ?? activeBookCol;
-        return (
-        <div className="space-y-2 pt-0.5">
-          {/* 1. Dual Pre-Chart King Pill Badges */}
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="bg-yellow-500/15 border border-yellow-500/80 text-[#fde047] rounded-full px-3.5 py-1 text-xs font-bold inline-flex items-center">
-              All-exp King {liveAllExpKingStrike} ·{" "}
-              {formatPct(headerBookCol.allExpKingConcPct)}%
-            </span>
-            {(exposureMode === "VEX" || exposureMode === "Combined") && (
-              <span className="bg-amber-500/15 border border-amber-400/80 text-[#fde047] rounded-full px-3.5 py-1 text-xs font-bold inline-flex items-center">
-                VEX King (multi-day) {liveAllExpKingStrike}
-              </span>
-            )}
-            {(expFilter !== "ALL" || liveAllExpKingStrike !== liveFilteredKingStrike) && (
-              <span className="bg-[#151b28] border border-cyan-500/60 text-[#38bdf8] rounded-full px-3.5 py-1 text-xs font-bold inline-flex items-center">
-                {expFilter === "ALL" || expFilter === "NEXT"
-                  ? has0DteActive
-                    ? `0DTE King ${liveFilteredKingStrike} · ${formatPct(headerBookCol.filteredKingConcPct)}%`
-                    : `Next exp King ${liveFilteredKingStrike}${nextExpShortDate ? ` (${nextExpShortDate})` : ""} · ${formatPct(headerBookCol.filteredKingConcPct)}%`
-                  : expFilter === "WEEK"
-                    ? `Week King ${liveFilteredKingStrike} · ${formatPct(headerBookCol.filteredKingConcPct)}%`
-                    : `${expFilter} King ${liveFilteredKingStrike} · ${formatPct(headerBookCol.filteredKingConcPct)}%`}
-              </span>
-            )}
-            {liveAllExpKingStrike !== liveFilteredKingStrike &&
-              ((headerBookCol.allExpKingConcPct < 15 && headerBookCol.filteredKingConcPct >= 20) ||
-                Math.abs(liveAllExpKingStrike - activeCandle.close) > dataset.sigma1Move * 1.05) && (
-                <span className="bg-amber-950/50 border border-amber-500/50 text-amber-200 rounded-full px-3.5 py-1 text-[11px] font-semibold inline-flex items-center gap-1.5">
-                  <span className="text-amber-400 font-bold">⚠️ King Trap Guardrail:</span>
-                  <span>
-                    All-exp {liveAllExpKingStrike} is distant ({formatPct(headerBookCol.allExpKingConcPct)}% share) · Active Intraday Pin is{" "}
-                    <strong className="text-cyan-300">
-                      ${liveFilteredKingStrike} ({formatPct(headerBookCol.filteredKingConcPct)}%)
-                    </strong>
-                    {activeCandle.close >= activeCandle.sma34 && liveAllExpKingStrike < activeCandle.close
-                      ? " — Avoid shorting HOD / deep OTM Puts above SMA34"
-                      : ""}
-                  </span>
-                </span>
-              )}
-          </div>
-
-          {/* 2. Moving Average Readout Row */}
-          <div className="text-[11px] font-mono tabular-nums flex flex-wrap items-center gap-4 text-slate-400">
-            <span className="inline-flex items-center gap-1.5">
-              <span className="inline-block w-3 h-[2px] bg-[#ffffff]" />
-              <span>SMA 5 (D)</span>
-              <span className="font-bold text-white">
-                {activeCandle.sma5d.toFixed(2)}
-              </span>
-            </span>
-
-            <span className="inline-flex items-center gap-1.5">
-              <span className="inline-block w-3 h-[2px] bg-[#14b8a6]" />
-              <span>EMA 21 (D)</span>
-              <span className="font-bold text-white">
-                {activeCandle.ema21d.toFixed(2)}
-              </span>
-            </span>
-
-            <span className="inline-flex items-center gap-1.5">
-              <span
-                className="inline-block w-3 h-[2px]"
-                style={{
-                  backgroundColor: isSma34Bullish ? "#22c55e" : "#ef4444",
-                }}
-              />
-              <span>SMA 34 (5m)</span>
-              <span className="font-bold text-white">
-                {activeCandle.sma34.toFixed(2)}
-              </span>
-            </span>
-
-            <span className="inline-flex items-center gap-1.5">
-              <span className="inline-block w-3 h-[2px] bg-[#f97316]" />
-              <span>SMA 55 (D)</span>
-              <span className="font-bold text-white">
-                {activeCandle.sma55d.toFixed(2)}
-              </span>
-            </span>
-          </div>
-
-          {/* 3. Active Candle Book Readout */}
-          <div className="text-[11px] font-mono tabular-nums text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
-            <span>{activeCandle.timeLabel}</span>
-            <span>·</span>
-            <span>
-              Net {exposureMode}{" "}
-              <strong className="text-white font-bold">
-                {activeBookCol.netGexB >= 0 ? "+" : ""}
-                {activeBookCol.netGexB.toFixed(2)}B
-              </strong>
-            </span>
-            <span>·</span>
-            <span className="inline-flex flex-wrap items-center gap-2">
-              <span>{exposureMode} levels</span>
-              {activeBookCol.topLevels.map((lvl, idx) => {
-                const isKingLvl = idx === 0;
-                const valFormatted = formatBookLevelValue(lvl.valueM);
-                if (isKingLvl) {
-                  return (
-                    <span key={lvl.strike} className="font-bold text-[#facc15]">
-                      {lvl.strike} {valFormatted}
-                    </span>
-                  );
-                }
-                return (
-                  <span key={lvl.strike} className="inline-flex items-center gap-1">
-                    <strong className="text-white font-bold">{lvl.strike}</strong>
-                    <span
-                      className={cn(
-                        "font-bold",
-                        lvl.valueM >= 0 ? "text-[#22d3ee]" : "text-[#a855f7]"
-                      )}
-                    >
-                      {valFormatted}
-                    </span>
-                  </span>
-                );
-              })}
-            </span>
-            <span>·</span>
-            <span>today&apos;s book</span>
-          </div>
-
-          {/* 4. Interactive Legend Row */}
-          <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-4">
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-[#22d3ee] shadow-[0_0_8px_#22d3ee] inline-block" />
-              <span>Positive γ</span>
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-[#a855f7] inline-block" />
-              <span>Negative γ</span>
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-[#facc15] shadow-[0_0_8px_rgba(250,204,21,0.7)] inline-block" />
-              <span>King</span>
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-[#fbbf24] inline-block" />
-              <span>Zero Γ</span>
-            </span>
-            {expFilter !== "ALL" && (
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-full bg-[#38bdf8] inline-block" />
-                <span>Filter</span>
-              </span>
-            )}
-          </div>
-        </div>
-        );
-      })()}
+      {dataset && activeCandle && activeBookCol && (
+        <GaiaPreChartTelemetryStrip
+          sigma1Move={dataset.sigma1Move}
+          activeCandle={activeCandle}
+          activeBookCol={activeBookCol}
+          headerBookCol={structuralBookCol ?? activeBookCol}
+          exposureMode={exposureMode}
+          expFilter={expFilter}
+          liveAllExpKingStrike={liveAllExpKingStrike}
+          liveFilteredKingStrike={liveFilteredKingStrike}
+          has0DteActive={has0DteActive}
+          nextExpShortDate={nextExpShortDate}
+          isSma34Bullish={isSma34Bullish}
+        />
+      )}
 
       {/* 3 & 4A. Core Chart Canvas Card + Interactive Session Replay Bar (Above the fold on 1280x720 & 1920x1080) */}
       <div
@@ -3813,37 +2443,14 @@ export function GaiaView() {
 
         {/* Minimalist MTF Divergence Status Strip (Non-occluding header bar above canvas aligned to CHART_PAD_LEFT=24) */}
         {dataset && DIVSYM.has(loadedTicker.toUpperCase()) && (
-          <div className="pl-6 flex items-center gap-2 font-mono text-[11px] text-slate-400 select-none">
-            <span className="text-slate-500 font-semibold tracking-wider">MTF:</span>
-            {(() => {
-              const c = dataset.candles[safeActiveIdx] || dataset.candles[dataset.candles.length - 1];
-              const cur = c?.close ?? dataset.priorClose ?? 0;
-              const vwap = flowVwapPoints[safeActiveIdx]?.flowVwap ?? cur;
-              const zg = (!isHistoricalOrReplay && gammaLevels?.zeroGamma && gammaLevels.zeroGamma > 0) ? gammaLevels.zeroGamma : (dataset.priorClose ?? vwap);
-              const slice = (n: number) => {
-                const arr = dataset.candles.slice(Math.max(0, safeActiveIdx - n + 1), safeActiveIdx + 1);
-                return arr.reduce((s, x) => s + x.close, 0) / Math.max(1, arr.length);
-              };
-              const tfs = [
-                { label: "5m", bull: cur >= slice(6) && cur >= vwap },
-                { label: "30m", bull: cur >= slice(12) && cur >= vwap },
-                { label: "2H", bull: cur >= slice(24) && cur >= zg },
-                { label: "1D", bull: cur >= (dataset.priorClose || zg) },
-                { label: "1W", bull: cur >= zg },
-              ];
-              return tfs.map((tf, idx) => (
-                <React.Fragment key={tf.label}>
-                  {idx > 0 && <span className="text-slate-700">|</span>}
-                  <span>
-                    {tf.label}{" "}
-                    <strong className={tf.bull ? "text-emerald-400" : "text-rose-400"}>
-                      {tf.bull ? "▲" : "▼"}
-                    </strong>
-                  </span>
-                </React.Fragment>
-              ));
-            })()}
-          </div>
+          <GaiaMtfDivergenceStrip
+            candles={dataset.candles}
+            safeActiveIdx={safeActiveIdx}
+            priorClose={dataset.priorClose}
+            flowVwapPoints={flowVwapPoints}
+            isHistoricalOrReplay={isHistoricalOrReplay}
+            zeroGamma={gammaLevels?.zeroGamma}
+          />
         )}
 
         <div
