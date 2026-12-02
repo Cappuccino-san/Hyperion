@@ -29,10 +29,15 @@ import {
 } from "../execution/profitRatchet";
 import { computeTradeRealizedPnl } from "../execution/pnlAccounting";
 import {
+  etMinutesOfDay,
+  etSecondsOfDay,
+  getEtClockParts,
   getNyseCalendarForYear,
   getSessionBoundsEt,
+  getTodayEt,
   isNyseHoliday,
 } from "../gaiaSessionGuards";
+import { getEtClockNow } from "../liveBotDaemon";
 import { isMarketOpen, type NbboQuote } from "../marketDataService";
 import {
   dispatchBrokerOrder,
@@ -1227,4 +1232,44 @@ test("2026-11-27 SPY 728C: -2.44% ratchet scratch unlocks same-direction CALL co
     "CALL",
     "evaluateBtoCandidateSetup must emit continuation CALL through evaluateLeg2StructuralGate after -2.44% scratch"
   );
+});
+
+test("HYP-201: Canonical getEtClockParts & getEtClockNow match etMinutesOfDay/getTodayEt across DST transitions", () => {
+  const samples = [
+    // DST Spring-Forward day (2026-03-08 Sunday): 00:00 EST, 09:35 EDT, 15:55 EDT
+    { iso: "2026-03-08T05:00:00Z", expectedDate: "2026-03-08", expectedMins: 0, expectedWeekday: false },
+    { iso: "2026-03-08T13:35:00Z", expectedDate: "2026-03-08", expectedMins: 575, expectedWeekday: false },
+    { iso: "2026-03-08T19:55:00Z", expectedDate: "2026-03-08", expectedMins: 955, expectedWeekday: false },
+    // Monday after spring-forward (2026-03-09 EDT): 09:35, 14:30, 15:55 ET
+    { iso: "2026-03-09T13:35:12Z", expectedDate: "2026-03-09", expectedMins: 575, expectedWeekday: true },
+    { iso: "2026-03-09T18:30:00Z", expectedDate: "2026-03-09", expectedMins: 870, expectedWeekday: true },
+    { iso: "2026-03-09T19:55:30Z", expectedDate: "2026-03-09", expectedMins: 955, expectedWeekday: true },
+    // DST Fall-Back day (2026-11-01 Sunday): 00:00 EDT, 09:35 EST, 15:55 EST
+    { iso: "2026-11-01T04:00:00Z", expectedDate: "2026-11-01", expectedMins: 0, expectedWeekday: false },
+    { iso: "2026-11-01T14:35:00Z", expectedDate: "2026-11-01", expectedMins: 575, expectedWeekday: false },
+    { iso: "2026-11-01T20:55:00Z", expectedDate: "2026-11-01", expectedMins: 955, expectedWeekday: false },
+    // Monday after fall-back (2026-11-02 EST): 09:35, 14:30, 15:55 ET
+    { iso: "2026-11-02T14:35:45Z", expectedDate: "2026-11-02", expectedMins: 575, expectedWeekday: true },
+    { iso: "2026-11-02T19:30:00Z", expectedDate: "2026-11-02", expectedMins: 870, expectedWeekday: true },
+    { iso: "2026-11-02T20:55:15Z", expectedDate: "2026-11-02", expectedMins: 955, expectedWeekday: true },
+  ];
+
+  for (const s of samples) {
+    const ms = Date.parse(s.iso);
+    const parts = getEtClockParts(ms);
+    const botClock = getEtClockNow(ms);
+
+    assert.equal(parts.etDate, s.expectedDate, `Date mismatch for ${s.iso}`);
+    assert.equal(parts.etDate, getTodayEt(new Date(ms)), `getTodayEt parity for ${s.iso}`);
+    assert.equal(parts.etMins, s.expectedMins, `Minutes mismatch for ${s.iso}`);
+    assert.equal(parts.etMins, etMinutesOfDay(ms), `etMinutesOfDay parity for ${s.iso}`);
+    assert.equal(parts.etSecs, etSecondsOfDay(ms), `etSecondsOfDay parity for ${s.iso}`);
+    assert.equal(parts.isWeekday, s.expectedWeekday, `Weekday mismatch for ${s.iso}`);
+
+    assert.deepEqual(botClock, {
+      etDate: parts.etDate,
+      etMins: parts.etMins,
+      isWeekday: parts.isWeekday,
+    });
+  }
 });

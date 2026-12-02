@@ -26,7 +26,7 @@ import {
 } from "@/lib/persistenceStore";
 import { getMergedIntradayHistory } from "@/lib/intradayHistory";
 import { computeCanonicalPdeSeries } from "@/lib/flowGammaVwap";
-import { getSessionBoundsEt } from "@/lib/gaiaSessionGuards";
+import { getEtClockParts, getSessionBoundsEt } from "@/lib/gaiaSessionGuards";
 import { evaluateZeroFlowFilter } from "@/lib/zeroFlowFilter";
 import { evaluateZeroShadowTick } from "@/lib/zeroShadowLedger";
 import {
@@ -80,27 +80,8 @@ export function getEtClockNow(nowMs: number = Date.now()): {
   etMins: number;
   isWeekday: boolean;
 } {
-  const dt = new Date(nowMs);
-  const fmt = new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/New_York",
-    weekday: "short",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  });
-  const parts = fmt.formatToParts(dt);
-  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
-  const hour = Number(get("hour") || 0) % 24;
-  const minute = Number(get("minute") || 0);
-  const weekday = get("weekday");
-  return {
-    etDate: `${get("year") || "1970"}-${get("month") || "01"}-${get("day") || "01"}`,
-    etMins: hour * 60 + minute,
-    isWeekday: weekday !== "Sat" && weekday !== "Sun",
-  };
+  const { etDate, etMins, isWeekday } = getEtClockParts(nowMs);
+  return { etDate, etMins, isWeekday };
 }
 
 function getEtDateString(nowMs: number = Date.now()): string {

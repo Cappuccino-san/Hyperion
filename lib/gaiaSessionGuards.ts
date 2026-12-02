@@ -167,6 +167,58 @@ const ET_DATE_WEEKDAY_FMT = new Intl.DateTimeFormat("en-US", {
   weekday: "short",
 });
 
+const ET_FULL_CLOCK_FMT = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York",
+  weekday: "short",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+  hourCycle: "h23",
+});
+
+export interface EtClockParts {
+  etDate: string;
+  etMins: number;
+  etSecs: number;
+  weekday: string;
+  isWeekday: boolean;
+}
+
+/**
+ * Single-allocation canonical ET clock snapshot (reuses module-level ICU formatter).
+ */
+export function getEtClockParts(nowMs: number = Date.now()): EtClockParts {
+  const parts = ET_FULL_CLOCK_FMT.formatToParts(new Date(nowMs));
+  let year = "1970";
+  let month = "01";
+  let day = "01";
+  let weekday = "Mon";
+  let hour = 0;
+  let minute = 0;
+  let second = 0;
+  for (const p of parts) {
+    if (p.type === "year") year = p.value;
+    else if (p.type === "month") month = p.value;
+    else if (p.type === "day") day = p.value;
+    else if (p.type === "weekday") weekday = p.value;
+    else if (p.type === "hour") hour = Number(p.value) % 24;
+    else if (p.type === "minute") minute = Number(p.value);
+    else if (p.type === "second") second = Number(p.value);
+  }
+  const etMins = hour * 60 + minute;
+  return {
+    etDate: `${year}-${month}-${day}`,
+    etMins,
+    etSecs: etMins * 60 + second,
+    weekday,
+    isWeekday: weekday !== "Sat" && weekday !== "Sun",
+  };
+}
+
 export function getEtDateAndWeekday(now: Date = new Date()): {
   etDate: string;
   weekday: string;
