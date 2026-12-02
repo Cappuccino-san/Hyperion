@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  DISCORD_DEDUP_TTL_MS,
+  DiscordAlertDedupCache,
+  MAX_DISCORD_DEDUP_ENTRIES,
   buildDiscordWebhookDispatchUrl,
   isValidDiscordWebhookUrl,
   sanitizeDiscordWebhookUrl,
@@ -78,5 +81,42 @@ test("sanitizeDiscordWebhookUrl handles empty, valid, and invalid inputs", () =>
       url: "https://discord.com/api/webhooks/123456789012345678/abc_123-XYZ",
       invalid: false,
     }
+  );
+});
+
+test("HYP-102: DiscordAlertDedupCache enforces 1-hour TTL expiration and 1024-entry BoundedMap cap", () => {
+  const cache = new DiscordAlertDedupCache(MAX_DISCORD_DEDUP_ENTRIES, DISCORD_DEDUP_TTL_MS);
+  const baseMs = 1_700_000_000_000;
+
+  assert.equal(cache.isDuplicate("evt-1", baseMs), false);
+  cache.record("evt-1", baseMs);
+  assert.equal(cache.isDuplicate("evt-1", baseMs + 1000), true);
+  assert.equal(cache.isDuplicate("evt-1", baseMs + DISCORD_DEDUP_TTL_MS - 1), true);
+
+  // At/after 1-hour TTL, entry expires and is evicted immediately on lookup
+  assert.equal(cache.isDuplicate("evt-1", baseMs + DISCORD_DEDUP_TTL_MS), false);
+  assert.equal(cache.size, 0);
+
+  // Recording a fresh event automatically prunes expired entries
+  cache.record("evt-old-1", baseMs);
+  cache.record("evt-old-2", baseMs + 10_000);
+  assert.equal(cache.size, 2);
+  cache.record("evt-fresh", baseMs + DISCORD_DEDUP_TTL_MS + 20_000);
+  assert.equal(cache.size, 1);
+  assert.equal(cache.isDuplicate("evt-old-1", baseMs + DISCORD_DEDUP_TTL_MS + 20_000), false);
+  assert.equal(cache.isDuplicate("evt-fresh", baseMs + DISCORD_DEDUP_TTL_MS + 20_000), true);
+
+  // BoundedMap cap at 1024 entries evicts oldest entries when exceeded
+  const boundedCache = new DiscordAlertDedupCache(MAX_DISCORD_DEDUP_ENTRIES, DISCORD_DEDUP_TTL_MS);
+  for (let i = 0; i < MAX_DISCORD_DEDUP_ENTRIES + 50; i++) {
+    boundedCache.record(`evt-cap-${i}`, baseMs + i);
+  }
+  assert.equal(boundedCache.size, MAX_DISCORD_DEDUP_ENTRIES);
+  assert.equal(boundedCache.isDuplicate("evt-cap-0", baseMs + 2000), false);
+  assert.equal(boundedCache.isDuplicate("evt-cap-49", baseMs + 2000), false);
+  assert.equal(boundedCache.isDuplicate("evt-cap-50", baseMs + 2000), true);
+  assert.equal(
+    boundedCache.isDuplicate(`evt-cap-${MAX_DISCORD_DEDUP_ENTRIES + 49}`, baseMs + 2000),
+    true
   );
 });

@@ -1,3 +1,5 @@
+import { BoundedMap } from "./marketCache";
+
 const ALLOWED_DISCORD_WEBHOOK_HOSTS = new Set([
   "discord.com",
   "discordapp.com",
@@ -63,4 +65,50 @@ export function sanitizeDiscordWebhookUrl(raw: unknown): { url?: string; invalid
   if (!trimmed) return { url: undefined, invalid: false };
   if (!isValidDiscordWebhookUrl(trimmed)) return { url: undefined, invalid: true };
   return { url: trimmed, invalid: false };
+}
+
+export const MAX_DISCORD_DEDUP_ENTRIES = 1024;
+export const DISCORD_DEDUP_TTL_MS = 3_600_000;
+
+export class DiscordAlertDedupCache {
+  private readonly entries: BoundedMap<string, number>;
+  private readonly ttlMs: number;
+
+  constructor(
+    maxEntries: number = MAX_DISCORD_DEDUP_ENTRIES,
+    ttlMs: number = DISCORD_DEDUP_TTL_MS
+  ) {
+    this.entries = new BoundedMap<string, number>(maxEntries);
+    this.ttlMs = Math.max(1, ttlMs);
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  pruneExpired(nowMs: number = Date.now()): number {
+    let removed = 0;
+    this.entries.forEach((ts, key) => {
+      if (nowMs - ts >= this.ttlMs) {
+        this.entries.delete(key);
+        removed++;
+      }
+    });
+    return removed;
+  }
+
+  isDuplicate(eventId: string, nowMs: number = Date.now()): boolean {
+    const existingTs = this.entries.get(eventId);
+    if (existingTs === undefined) return false;
+    if (nowMs - existingTs >= this.ttlMs) {
+      this.entries.delete(eventId);
+      return false;
+    }
+    return true;
+  }
+
+  record(eventId: string, nowMs: number = Date.now()): void {
+    this.pruneExpired(nowMs);
+    this.entries.set(eventId, nowMs);
+  }
 }

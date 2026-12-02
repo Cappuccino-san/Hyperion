@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { authorizeAdminRequest } from "@/lib/adminAuth";
+import { resolveExecutionMode } from "@/lib/brokerExecution";
 import { GET as getOptionsRoute } from "@/app/api/options/route";
 import {
   evaluateTradeSignals,
@@ -607,7 +608,7 @@ export async function GET(req: NextRequest) {
       alphaPriors,
       zeroShadow: readZeroShadowSummary(policyTicker, todayEt),
       zeroTelemetry,
-      executionMode: "PAPER_SHADOW",
+      executionMode: resolveExecutionMode(),
       executionLocked: isExecutionHalted(),
       sessionDate: todayEt,
       timestamp: new Date().toISOString(),
@@ -620,6 +621,11 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    // Fail-closed admin guard for all state-mutating POST /api/signals paths
+    // (including REGISTER_TRACKED_TICKER, SYNC_GAIA_TICKER_SIGNALS, and fallthrough evaluation)
+    const authError = authorizeAdminRequest(req);
+    if (authError) return authError;
+
     const body = await req.json();
     const webhookValidation = sanitizeDiscordWebhookUrl(body.webhookUrl);
     if (webhookValidation.invalid) {
@@ -632,13 +638,11 @@ export async function POST(req: NextRequest) {
       process.env.NODE_ENV === "production" ? undefined : webhookValidation.url;
 
     if (body.action === "EMERGENCY_LOCK" || body.action === "UNLOCK_EXECUTION" || body.action === "FLATTEN_PAPER_POSITIONS") {
-      const authError = authorizeAdminRequest(req);
-      if (authError) return authError;
       if (body.action === "UNLOCK_EXECUTION") {
         setExecutionHalted(false);
         return NextResponse.json({
           success: true,
-          executionMode: "PAPER_SHADOW",
+          executionMode: resolveExecutionMode(),
           executionLocked: false,
           flattenedTickers: [],
         });
@@ -671,7 +675,7 @@ export async function POST(req: NextRequest) {
       }
       return NextResponse.json({
         success: true,
-        executionMode: "PAPER_SHADOW",
+        executionMode: resolveExecutionMode(),
         executionLocked: true,
         flattenedTickers,
       });
@@ -751,8 +755,6 @@ export async function POST(req: NextRequest) {
     }
 
     if (body.action === "clear") {
-      const authError = authorizeAdminRequest(req);
-      if (authError) return authError;
       const lockToken = await acquireBarEvaluationLockWithWait(2500, req.signal);
       if (!lockToken) {
         return NextResponse.json({ error: "Evaluation lock busy" }, { status: 409 });
@@ -766,8 +768,6 @@ export async function POST(req: NextRequest) {
     }
 
     if (body.action === "send_daily_recap") {
-      const authError = authorizeAdminRequest(req);
-      if (authError) return authError;
       const recapDate = parseIsoDateParam(body.date ?? body.sessionDate);
       if (
         isHistoricalBackfillRequest({
@@ -798,8 +798,6 @@ export async function POST(req: NextRequest) {
     }
 
     if (body.action === "send_radar") {
-      const authError = authorizeAdminRequest(req);
-      if (authError) return authError;
       if (
         isHistoricalBackfillRequest({
           explicitFlag: body.isHistoricalBackfill,

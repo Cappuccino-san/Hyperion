@@ -13,6 +13,7 @@
 import { NbboQuote, executeNbboOrder, ExecutionFillResult, isMarketOpen } from "@/lib/marketDataService";
 import { calculateSmallAccountSize } from "@/lib/positionSizer";
 import { etMinutesOfDay, getSessionBoundsEt, getTodayEt, toEpochSec } from "@/lib/gaiaSessionGuards";
+import { BoundedMap } from "@/lib/marketCache";
 
 export type ExecutionMode = "PAPER_SHADOW" | "LIVE";
 export type OrderLifecycleState = "SUBMITTED" | "PARTIAL" | "FILLED" | "CANCELLED" | "REJECTED";
@@ -76,9 +77,15 @@ export function resolveExecutionMode(
 
 function isKillSwitchHalted(): boolean {
   const g = globalThis as unknown as {
-    __hyperionLiveBotState?: { executionHalted?: boolean };
+    __hyperionLiveBotState?: {
+      isExecutionHalted?: boolean;
+      executionHalted?: boolean;
+    };
   };
-  return Boolean(g.__hyperionLiveBotState?.executionHalted);
+  return Boolean(
+    g.__hyperionLiveBotState?.isExecutionHalted ||
+      g.__hyperionLiveBotState?.executionHalted
+  );
 }
 
 export function buildDeterministicClientOrderId(request: BrokerOrderRequest): string {
@@ -224,9 +231,81 @@ function recordSubmittedClientOrderId(clientOrderId: string): void {
   }
 }
 
-function validateLiveBrokerOrder(request: BrokerOrderRequest): string | null {
-  const gate = evaluatePreTradeRiskGate(request, { enforceIdempotency: false });
+function validateLiveBrokerOrder(
+  request: BrokerOrderRequest,
+  env?: Record<string, string | undefined>
+): string | null {
+  const gate = evaluatePreTradeRiskGate(request, { enforceIdempotency: false, env });
   return gate.allowed ? null : (gate.reason ?? "PRE_TRADE_RISK_GATE_REJECTED");
+}
+
+function normalizeOrderLifecycleState(raw: unknown): OrderLifecycleState {
+  const s = String(raw || "submitted").trim().toLowerCase();
+  if (s === "filled") return "FILLED";
+  if (s === "partially_filled" || s === "partial") return "PARTIAL";
+  if (s === "canceled" || s === "cancelled" || s === "expired") return "CANCELLED";
+  if (s === "rejected" || s === "failed" || s === "error") return "REJECTED";
+  return "SUBMITTED";
+}
+
+function normalizeFilledQty(raw: unknown, maxQty: 1 | 2): 0 | 1 | 2 {
+  const n = Math.floor(Number(raw));
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  const clamped = Math.min(maxQty, n);
+  return clamped >= 2 ? 2 : 1;
+}
+
+function computeSlipFillAccounting(params: {
+  lifecycleStatus: OrderLifecycleState;
+  requestQty: 1 | 2;
+  rawFilledQty: unknown;
+  rawAvgPrice: unknown;
+  submittedPrice: number;
+  referencePrice: number;
+}): {
+  filledQty: 0 | 1 | 2;
+  filledPrice: number;
+  totalOutlayOrProceeds: number;
+  slippage: number;
+} {
+  const parsedRawQty = Number(params.rawFilledQty);
+  const parsedRawPrice = Number(params.rawAvgPrice);
+  const effectiveFillPrice =
+    Number.isFinite(parsedRawPrice) && parsedRawPrice > 0
+      ? parsedRawPrice
+      : params.submittedPrice;
+
+  if (params.lifecycleStatus === "FILLED") {
+    const filledQty = normalizeFilledQty(
+      Number.isFinite(parsedRawQty) && parsedRawQty > 0 ? parsedRawQty : params.requestQty,
+      params.requestQty
+    );
+    const filledPrice = Number(effectiveFillPrice.toFixed(4));
+    return {
+      filledQty,
+      filledPrice,
+      totalOutlayOrProceeds: Number((filledPrice * 100 * filledQty).toFixed(2)),
+      slippage: Number(Math.abs(filledPrice - params.referencePrice).toFixed(2)),
+    };
+  }
+
+  if (params.lifecycleStatus === "PARTIAL" && Number.isFinite(parsedRawQty) && parsedRawQty > 0) {
+    const filledQty = normalizeFilledQty(parsedRawQty, params.requestQty);
+    const filledPrice = Number(effectiveFillPrice.toFixed(4));
+    return {
+      filledQty,
+      filledPrice,
+      totalOutlayOrProceeds: Number((filledPrice * 100 * filledQty).toFixed(2)),
+      slippage: Number(Math.abs(filledPrice - params.referencePrice).toFixed(2)),
+    };
+  }
+
+  return {
+    filledQty: 0,
+    filledPrice: 0,
+    totalOutlayOrProceeds: 0,
+    slippage: 0,
+  };
 }
 
 function buildRejectedSlip(
@@ -242,12 +321,13 @@ function buildRejectedSlip(
     fillSlipId: `${fillSlipIdPrefix}-${nowTs}`,
     broker,
     brokerOrderId,
+    clientOrderId: request.clientOrderId,
     timestamp: nowTs,
     timeEt: new Date().toLocaleTimeString("en-US", { timeZone: "America/New_York" }),
     ticker: request.ticker,
     symbol: request.symbol,
     action: request.action,
-    filledQty: request.contractsQty,
+    filledQty: 0,
     filledPrice: 0,
     totalOutlayOrProceeds: 0,
     nbboBid: request.quote.bid,
@@ -286,7 +366,7 @@ export interface BrokerFillSlip {
   ticker: string;
   symbol: string;
   action: "BUY_TO_OPEN" | "SELL_TO_CLOSE";
-  filledQty: 1 | 2;
+  filledQty: 0 | 1 | 2;
   filledPrice: number;
   totalOutlayOrProceeds: number;
   nbboBid: number;
@@ -301,7 +381,23 @@ export interface BrokerFillSlip {
 /**
  * Simulated Institutional Broker with realistic LOB fill mechanics
  */
-class InstitutionalSimulatedBroker {
+class InstitutionalSimulatedBroker implements ExecutionAdapter {
+  readonly broker: SupportedBroker = "INSTITUTIONAL_SIMULATOR";
+  private readonly orders = new BoundedMap<
+    string,
+    { status: OrderLifecycleState; filledQty: number; avgFillPrice: number }
+  >(512);
+  private readonly positions = new Map<string, number>();
+
+  isConfigured(): boolean {
+    return true;
+  }
+
+  resetForTests(): void {
+    this.orders.clear();
+    this.positions.clear();
+  }
+
   async executeOrder(request: BrokerOrderRequest): Promise<BrokerFillSlip> {
     const isBuy = request.action === "BUY_TO_OPEN";
     const simAction = isBuy ? "BUY" : "SELL";
@@ -354,18 +450,32 @@ class InstitutionalSimulatedBroker {
     });
 
     const slipId = `SLIP-SIM-${request.ticker}-${nowTs}-${Math.floor(Math.random() * 100000)}`;
-    const brokerOrderId = `RH-SIM-ORD-${Date.now().toString(36).toUpperCase()}`;
+    const brokerOrderId = `RH-SIM-ORD-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 1000)}`;
+
+    this.orders.set(brokerOrderId, {
+      status: "FILLED",
+      filledQty: effectiveQty,
+      avgFillPrice: execResult.fillPrice,
+    });
+    const prevQty = this.positions.get(request.symbol) ?? 0;
+    const nextQty = isBuy ? prevQty + effectiveQty : Math.max(0, prevQty - effectiveQty);
+    if (nextQty > 0) {
+      this.positions.set(request.symbol, nextQty);
+    } else {
+      this.positions.delete(request.symbol);
+    }
 
     return {
       fillSlipId: slipId,
       broker: "INSTITUTIONAL_SIMULATOR",
       brokerOrderId,
+      clientOrderId: request.clientOrderId,
       timestamp: nowTs,
       timeEt,
       ticker: request.ticker,
       symbol: request.symbol,
       action: request.action,
-      filledQty: request.contractsQty,
+      filledQty: effectiveQty,
       filledPrice: execResult.fillPrice,
       totalOutlayOrProceeds: execResult.totalOutlay,
       nbboBid: request.quote.bid,
@@ -377,6 +487,37 @@ class InstitutionalSimulatedBroker {
         "base64"
       )}`,
     };
+  }
+
+  async pollOrderStatus(brokerOrderId: string): Promise<{
+    brokerOrderId: string;
+    status: OrderLifecycleState;
+    filledQty: number;
+    avgFillPrice: number;
+  }> {
+    const recorded = this.orders.get(brokerOrderId);
+    if (!recorded) {
+      return {
+        brokerOrderId,
+        status: "REJECTED",
+        filledQty: 0,
+        avgFillPrice: 0,
+      };
+    }
+    return {
+      brokerOrderId,
+      ...recorded,
+    };
+  }
+
+  async reconcileBrokerPositions(
+    ledgerPositions: Array<{ symbol: string; qty: number }>
+  ): Promise<BrokerReconciliationReport> {
+    const brokerPositions: Array<{ symbol: string; qty: number }> = [];
+    this.positions.forEach((qty, symbol) => {
+      if (qty > 0) brokerPositions.push({ symbol, qty });
+    });
+    return reconcileLedgerVsBrokerPositions(this.broker, ledgerPositions, brokerPositions);
   }
 
   private createRejectedSlip(
@@ -392,23 +533,31 @@ class InstitutionalSimulatedBroker {
  * Robinhood Live REST API Client Hooks
  * Ready for live execution when ROBINHOOD_BEARER_TOKEN is provided.
  */
-class RobinhoodApiClient {
-  private token: string | null = null;
+class RobinhoodApiClient implements ExecutionAdapter {
+  readonly broker: SupportedBroker = "ROBINHOOD";
 
-  constructor() {
-    this.token = process.env.ROBINHOOD_BEARER_TOKEN || process.env.ROBINHOOD_AUTH_TOKEN || null;
+  private getToken(env: Record<string, string | undefined> = process.env): string | null {
+    return (env.ROBINHOOD_BEARER_TOKEN || env.ROBINHOOD_AUTH_TOKEN || "").trim() || null;
   }
 
-  isConfigured(): boolean {
-    return Boolean(this.token);
+  private getAccountNumber(env: Record<string, string | undefined> = process.env): string | undefined {
+    return env.ROBINHOOD_ACCOUNT_NUMBER?.trim() || undefined;
   }
 
-  async executeOrder(request: BrokerOrderRequest): Promise<BrokerFillSlip> {
-    if (!this.token) {
+  isConfigured(env: Record<string, string | undefined> = process.env): boolean {
+    return Boolean(this.getToken(env));
+  }
+
+  async executeOrder(
+    request: BrokerOrderRequest,
+    env: Record<string, string | undefined> = process.env
+  ): Promise<BrokerFillSlip> {
+    const token = this.getToken(env);
+    if (!token) {
       throw new Error("Robinhood API client is not configured with an authentication token.");
     }
 
-    const validationError = validateLiveBrokerOrder(request);
+    const validationError = validateLiveBrokerOrder(request, env);
     if (validationError) {
       return buildRejectedSlip(request, "ROBINHOOD", validationError, "PRECHECK_REJECTED", "ROBINHOOD_PRECHECK_REJECTED", "RH-REJ");
     }
@@ -422,13 +571,13 @@ class RobinhoodApiClient {
       const res = await fetch("https://api.robinhood.com/options/orders/", {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${this.token}`,
+          Authorization: `Bearer ${token}`,
           "Content-Type": "application/json",
           Accept: "application/json",
         },
         signal: AbortSignal.timeout(10_000),
         body: JSON.stringify({
-          account: process.env.ROBINHOOD_ACCOUNT_NUMBER,
+          account: this.getAccountNumber(env),
           direction: isBuy ? "debit" : "credit",
           time_in_force: "gfd",
           trigger: "immediate",
@@ -464,18 +613,15 @@ class RobinhoodApiClient {
       }
 
       const submittedPrice = Number(json.price || price);
-      const totalOutlayOrProceeds = Number((submittedPrice * 100 * request.contractsQty).toFixed(2));
-      const rawState = String(json.state || "submitted").toLowerCase();
-      const lifecycleStatus: OrderLifecycleState =
-        rawState === "filled"
-          ? "FILLED"
-          : rawState === "partially_filled"
-            ? "PARTIAL"
-            : rawState === "cancelled" || rawState === "canceled"
-              ? "CANCELLED"
-              : rawState === "rejected" || rawState === "failed"
-                ? "REJECTED"
-                : "SUBMITTED";
+      const lifecycleStatus = normalizeOrderLifecycleState(json.state);
+      const accounting = computeSlipFillAccounting({
+        lifecycleStatus,
+        requestQty: request.contractsQty,
+        rawFilledQty: json.processed_quantity ?? json.filled_quantity,
+        rawAvgPrice: json.average_price ?? json.avg_fill_price ?? json.price,
+        submittedPrice,
+        referencePrice: price,
+      });
 
       return {
         fillSlipId: `SLIP-RH-${json.id || nowTs}`,
@@ -488,39 +634,108 @@ class RobinhoodApiClient {
         ticker: request.ticker,
         symbol: request.symbol,
         action: request.action,
-        filledQty: request.contractsQty,
-        filledPrice: submittedPrice,
-        totalOutlayOrProceeds,
+        filledQty: accounting.filledQty,
+        filledPrice: accounting.filledPrice,
+        totalOutlayOrProceeds: accounting.totalOutlayOrProceeds,
         nbboBid: request.quote.bid,
         nbboAsk: request.quote.ask,
         effectiveSpread: request.quote.spread,
-        slippage: Number(Math.abs(submittedPrice - (isBuy ? request.quote.ask : request.quote.bid)).toFixed(2)),
+        slippage: accounting.slippage,
         status: lifecycleStatus,
-        ledgerSignature: `ROBINHOOD_${lifecycleStatus}:${json.id}:${submittedPrice}`,
+        ledgerSignature: `ROBINHOOD_${lifecycleStatus}:${json.id || nowTs}:${accounting.filledPrice}`,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Robinhood connection failed";
+      return buildRejectedSlip(
+        request,
+        "ROBINHOOD",
+        msg,
+        "NETWORK_ERROR",
+        "NETWORK_EXCEPTION",
+        "RH-FAIL"
+      );
+    }
+  }
+
+  async pollOrderStatus(
+    brokerOrderId: string,
+    env: Record<string, string | undefined> = process.env
+  ): Promise<{
+    brokerOrderId: string;
+    status: OrderLifecycleState;
+    filledQty: number;
+    avgFillPrice: number;
+  }> {
+    const token = this.getToken(env);
+    if (!token) {
+      throw new Error("Robinhood API client is not configured with an authentication token.");
+    }
+    const res = await fetch(
+      `https://api.robinhood.com/options/orders/${encodeURIComponent(brokerOrderId)}/`,
+      {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/json",
+        },
+        signal: AbortSignal.timeout(10_000),
+      }
+    );
+    const json = await res.json();
+    if (!res.ok || json?.error) {
       return {
-        fillSlipId: `RH-FAIL-${Date.now()}`,
-        broker: "ROBINHOOD",
-        brokerOrderId: "NETWORK_ERROR",
-        timestamp: Math.floor(Date.now() / 1000),
-        timeEt: new Date().toLocaleTimeString("en-US", { timeZone: "America/New_York" }),
-        ticker: request.ticker,
-        symbol: request.symbol,
-        action: request.action,
-        filledQty: request.contractsQty,
-        filledPrice: 0,
-        totalOutlayOrProceeds: 0,
-        nbboBid: request.quote.bid,
-        nbboAsk: request.quote.ask,
-        effectiveSpread: request.quote.spread,
-        slippage: 0,
+        brokerOrderId,
         status: "REJECTED",
-        rejectionReason: msg,
-        ledgerSignature: "NETWORK_EXCEPTION",
+        filledQty: 0,
+        avgFillPrice: 0,
       };
     }
+    const status = normalizeOrderLifecycleState(json.state);
+    const rawQty = Number(json.processed_quantity ?? json.filled_quantity ?? 0);
+    const rawPrice = Number(json.average_price ?? json.avg_fill_price ?? 0);
+    const isFilledOrPartial = status === "FILLED" || status === "PARTIAL";
+    return {
+      brokerOrderId: String(json.id || brokerOrderId),
+      status,
+      filledQty: isFilledOrPartial && Number.isFinite(rawQty) && rawQty > 0 ? rawQty : 0,
+      avgFillPrice: isFilledOrPartial && Number.isFinite(rawPrice) && rawPrice > 0 ? rawPrice : 0,
+    };
+  }
+
+  async reconcileBrokerPositions(
+    ledgerPositions: Array<{ symbol: string; qty: number }>,
+    env: Record<string, string | undefined> = process.env
+  ): Promise<BrokerReconciliationReport> {
+    const token = this.getToken(env);
+    if (!token) {
+      throw new Error("Robinhood API client is not configured with an authentication token.");
+    }
+    const res = await fetch("https://api.robinhood.com/options/positions/?nonzero=true", {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/json",
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) {
+      throw new Error(`Robinhood positions reconciliation failed with HTTP ${res.status}`);
+    }
+    const json = await res.json();
+    const rawList: Array<Record<string, unknown>> = Array.isArray(json?.results)
+      ? json.results
+      : Array.isArray(json)
+        ? json
+        : [];
+    const brokerPositions: Array<{ symbol: string; qty: number }> = [];
+    for (const row of rawList) {
+      const symbol = String(row.option_symbol ?? row.symbol ?? row.chain_symbol ?? "").trim();
+      const qty = Number(row.quantity ?? 0);
+      if (symbol && Number.isFinite(qty) && qty > 0) {
+        brokerPositions.push({ symbol, qty });
+      }
+    }
+    return reconcileLedgerVsBrokerPositions(this.broker, ledgerPositions, brokerPositions);
   }
 }
 
@@ -528,25 +743,34 @@ class RobinhoodApiClient {
  * Tradier Live Brokerage Client Hooks
  * Ready for live execution when TRADIER_API_KEY is provided.
  */
-class TradierApiClient {
-  private apiKey: string | null = null;
-  private accountId: string | null = null;
+class TradierApiClient implements ExecutionAdapter {
+  readonly broker: SupportedBroker = "TRADIER";
 
-  constructor() {
-    this.apiKey = (process.env.TRADIER_API_KEY || process.env.TRADIER_ACCESS_TOKEN || "").trim() || null;
-    this.accountId = process.env.TRADIER_ACCOUNT_ID?.trim() || null;
+  private getCredentials(env: Record<string, string | undefined> = process.env): {
+    apiKey: string | null;
+    accountId: string | null;
+  } {
+    return {
+      apiKey: (env.TRADIER_API_KEY || env.TRADIER_ACCESS_TOKEN || "").trim() || null,
+      accountId: env.TRADIER_ACCOUNT_ID?.trim() || null,
+    };
   }
 
-  isConfigured(): boolean {
-    return Boolean(this.apiKey && this.accountId);
+  isConfigured(env: Record<string, string | undefined> = process.env): boolean {
+    const { apiKey, accountId } = this.getCredentials(env);
+    return Boolean(apiKey && accountId);
   }
 
-  async executeOrder(request: BrokerOrderRequest): Promise<BrokerFillSlip> {
-    if (!this.apiKey || !this.accountId) {
+  async executeOrder(
+    request: BrokerOrderRequest,
+    env: Record<string, string | undefined> = process.env
+  ): Promise<BrokerFillSlip> {
+    const { apiKey, accountId } = this.getCredentials(env);
+    if (!apiKey || !accountId) {
       throw new Error("Tradier API client is not configured with an API key and account ID.");
     }
 
-    const validationError = validateLiveBrokerOrder(request);
+    const validationError = validateLiveBrokerOrder(request, env);
     if (validationError) {
       return buildRejectedSlip(request, "TRADIER", validationError, "PRECHECK_REJECTED", "TRADIER_PRECHECK_REJECTED", "TRAD-REJ");
     }
@@ -567,10 +791,10 @@ class TradierApiClient {
         price: price.toFixed(2),
       });
 
-      const res = await fetch(`https://api.tradier.com/v1/accounts/${this.accountId}/orders`, {
+      const res = await fetch(`https://api.tradier.com/v1/accounts/${encodeURIComponent(accountId)}/orders`, {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${this.apiKey}`,
+          Authorization: `Bearer ${apiKey}`,
           Accept: "application/json",
           "Content-Type": "application/x-www-form-urlencoded",
         },
@@ -600,19 +824,15 @@ class TradierApiClient {
       }
 
       const orderId = String(json?.order?.id || nowTs);
-      const submittedPrice = price;
-      const totalOutlayOrProceeds = Number((submittedPrice * 100 * request.contractsQty).toFixed(2));
-      const rawStatus = String(json?.order?.status || "submitted").toLowerCase();
-      const lifecycleStatus: OrderLifecycleState =
-        rawStatus === "filled"
-          ? "FILLED"
-          : rawStatus === "partially_filled"
-            ? "PARTIAL"
-            : rawStatus === "canceled" || rawStatus === "cancelled"
-              ? "CANCELLED"
-              : rawStatus === "rejected"
-                ? "REJECTED"
-                : "SUBMITTED";
+      const lifecycleStatus = normalizeOrderLifecycleState(json?.order?.status);
+      const accounting = computeSlipFillAccounting({
+        lifecycleStatus,
+        requestQty: request.contractsQty,
+        rawFilledQty: json?.order?.exec_quantity ?? json?.order?.filled_quantity,
+        rawAvgPrice: json?.order?.avg_fill_price ?? json?.order?.average_price ?? json?.order?.price,
+        submittedPrice: price,
+        referencePrice: price,
+      });
 
       return {
         fillSlipId: `SLIP-TRAD-${orderId}`,
@@ -625,39 +845,113 @@ class TradierApiClient {
         ticker: request.ticker,
         symbol: request.symbol,
         action: request.action,
-        filledQty: request.contractsQty,
-        filledPrice: submittedPrice,
-        totalOutlayOrProceeds,
+        filledQty: accounting.filledQty,
+        filledPrice: accounting.filledPrice,
+        totalOutlayOrProceeds: accounting.totalOutlayOrProceeds,
         nbboBid: request.quote.bid,
         nbboAsk: request.quote.ask,
         effectiveSpread: request.quote.spread,
-        slippage: 0,
+        slippage: accounting.slippage,
         status: lifecycleStatus,
-        ledgerSignature: `TRADIER_${lifecycleStatus}:${orderId}:${submittedPrice}`,
+        ledgerSignature: `TRADIER_${lifecycleStatus}:${orderId}:${accounting.filledPrice}`,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Tradier connection failed";
+      return buildRejectedSlip(
+        request,
+        "TRADIER",
+        msg,
+        "NETWORK_ERROR",
+        "NETWORK_EXCEPTION",
+        "TRAD-FAIL"
+      );
+    }
+  }
+
+  async pollOrderStatus(
+    brokerOrderId: string,
+    env: Record<string, string | undefined> = process.env
+  ): Promise<{
+    brokerOrderId: string;
+    status: OrderLifecycleState;
+    filledQty: number;
+    avgFillPrice: number;
+  }> {
+    const { apiKey, accountId } = this.getCredentials(env);
+    if (!apiKey || !accountId) {
+      throw new Error("Tradier API client is not configured with an API key and account ID.");
+    }
+    const res = await fetch(
+      `https://api.tradier.com/v1/accounts/${encodeURIComponent(accountId)}/orders/${encodeURIComponent(brokerOrderId)}`,
+      {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          Accept: "application/json",
+        },
+        signal: AbortSignal.timeout(10_000),
+      }
+    );
+    const json = await res.json();
+    if (!res.ok || json?.errors) {
       return {
-        fillSlipId: `TRAD-FAIL-${Date.now()}`,
-        broker: "TRADIER",
-        brokerOrderId: "NETWORK_ERROR",
-        timestamp: Math.floor(Date.now() / 1000),
-        timeEt: new Date().toLocaleTimeString("en-US", { timeZone: "America/New_York" }),
-        ticker: request.ticker,
-        symbol: request.symbol,
-        action: request.action,
-        filledQty: request.contractsQty,
-        filledPrice: 0,
-        totalOutlayOrProceeds: 0,
-        nbboBid: request.quote.bid,
-        nbboAsk: request.quote.ask,
-        effectiveSpread: request.quote.spread,
-        slippage: 0,
+        brokerOrderId,
         status: "REJECTED",
-        rejectionReason: msg,
-        ledgerSignature: "NETWORK_EXCEPTION",
+        filledQty: 0,
+        avgFillPrice: 0,
       };
     }
+    const order = json?.order ?? {};
+    const status = normalizeOrderLifecycleState(order.status);
+    const rawQty = Number(order.exec_quantity ?? order.filled_quantity ?? 0);
+    const rawPrice = Number(order.avg_fill_price ?? order.average_price ?? 0);
+    const isFilledOrPartial = status === "FILLED" || status === "PARTIAL";
+    return {
+      brokerOrderId: String(order.id || brokerOrderId),
+      status,
+      filledQty: isFilledOrPartial && Number.isFinite(rawQty) && rawQty > 0 ? rawQty : 0,
+      avgFillPrice: isFilledOrPartial && Number.isFinite(rawPrice) && rawPrice > 0 ? rawPrice : 0,
+    };
+  }
+
+  async reconcileBrokerPositions(
+    ledgerPositions: Array<{ symbol: string; qty: number }>,
+    env: Record<string, string | undefined> = process.env
+  ): Promise<BrokerReconciliationReport> {
+    const { apiKey, accountId } = this.getCredentials(env);
+    if (!apiKey || !accountId) {
+      throw new Error("Tradier API client is not configured with an API key and account ID.");
+    }
+    const res = await fetch(
+      `https://api.tradier.com/v1/accounts/${encodeURIComponent(accountId)}/positions`,
+      {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          Accept: "application/json",
+        },
+        signal: AbortSignal.timeout(10_000),
+      }
+    );
+    if (!res.ok) {
+      throw new Error(`Tradier positions reconciliation failed with HTTP ${res.status}`);
+    }
+    const json = await res.json();
+    const rawPos = json?.positions && json.positions !== "null" ? json.positions.position : null;
+    const rawList: Array<Record<string, unknown>> = Array.isArray(rawPos)
+      ? rawPos
+      : rawPos && typeof rawPos === "object"
+        ? [rawPos as Record<string, unknown>]
+        : [];
+    const brokerPositions: Array<{ symbol: string; qty: number }> = [];
+    for (const row of rawList) {
+      const symbol = String(row.symbol ?? "").trim();
+      const qty = Number(row.quantity ?? 0);
+      if (symbol && Number.isFinite(qty) && qty > 0) {
+        brokerPositions.push({ symbol, qty });
+      }
+    }
+    return reconcileLedgerVsBrokerPositions(this.broker, ledgerPositions, brokerPositions);
   }
 }
 
@@ -740,11 +1034,11 @@ export async function dispatchBrokerOrder(
   }
 
   if (gate.executionMode === "LIVE") {
-    if (robinhoodBroker.isConfigured()) {
-      return robinhoodBroker.executeOrder(normalizedReq);
+    if (robinhoodBroker.isConfigured(options?.env)) {
+      return robinhoodBroker.executeOrder(normalizedReq, options?.env);
     }
-    if (tradierBroker.isConfigured()) {
-      return tradierBroker.executeOrder(normalizedReq);
+    if (tradierBroker.isConfigured(options?.env)) {
+      return tradierBroker.executeOrder(normalizedReq, options?.env);
     }
   }
 

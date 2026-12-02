@@ -51,6 +51,16 @@ import { GaiaSignalFsm, computeCausalEquilibriumDispersion, type GaiaBarData } f
 import { GET as getSignalsRoute, POST as postSignalsRoute } from "../../app/api/signals/route";
 import { POST as postDiscordRoute } from "../../app/api/discord/route";
 import { authorizeAdminRequest } from "../adminAuth";
+import {
+  type ExecutionAdapter,
+  dispatchBrokerOrder,
+  evaluatePreTradeRiskGate,
+  resetOrderIdempotencyCacheForTests,
+  robinhoodBroker,
+  simBroker,
+  tradierBroker,
+} from "../brokerExecution";
+import { setExecutionHalted } from "../liveBotDaemon";
 import type { OptionTradePosition } from "../execution/types";
 
 const tempCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "hyperion-guards-test-"));
@@ -2617,4 +2627,502 @@ test("$100 Core Microstructure Package: unstarved scoreSetupExpectancy, entryLag
   assert.equal(afterStall, null, "25m failed-impulse exit must close stalled position at Bid");
   assert.equal(emitted.length, 1);
   assert.match(emitted[0].reason, /EARLY FAILED-IMPULSE EXIT \(25M <20% MFE <=-15%\)/);
+});
+
+test("HYP-101: setExecutionHalted(true) fails closed in brokerExecution & /api/signals reports resolveExecutionMode()", async () => {
+  const prevExecMode = process.env.HYPERION_EXECUTION_MODE;
+  const prevArmToken = process.env.HYPERION_LIVE_ARM_TOKEN;
+  const nowEt = new Date("2026-12-01T15:00:00Z"); // 10:00 AM ET (valid RTH BTO window)
+  const quoteTs = Math.floor(nowEt.getTime() / 1000) - 2;
+  const validRequest = {
+    ticker: "SPY",
+    symbol: "SPY261201C00740000",
+    action: "BUY_TO_OPEN" as const,
+    contractsQty: 1 as const,
+    orderType: "LIMIT" as const,
+    limitPrice: 0.65,
+    nowEt,
+    quote: {
+      symbol: "SPY261201C00740000",
+      ticker: "SPY",
+      strike: 740,
+      expiration: "2026-12-01",
+      optionType: "CALL" as const,
+      bid: 0.60,
+      ask: 0.64,
+      bidSize: 50,
+      askSize: 50,
+      lastPrice: 0.62,
+      midPrice: 0.62,
+      spread: 0.04,
+      spreadPct: 0.04 / 0.64,
+      impliedVol: 0.16,
+      delta: 0.35,
+      gamma: 0.04,
+      theta: -0.1,
+      timestamp: quoteTs,
+      exchange: "CBOE",
+      source: "REALTIME_NBBO_SYNCHRONIZED" as const,
+    },
+  };
+
+  resetOrderIdempotencyCacheForTests();
+  try {
+    setExecutionHalted(false);
+    const gateOpen = evaluatePreTradeRiskGate(validRequest);
+    assert.equal(gateOpen.allowed, true, "Pre-trade risk gate should allow valid order when unlocked");
+
+    setExecutionHalted(true);
+    const gateHalted = evaluatePreTradeRiskGate(validRequest);
+    assert.equal(gateHalted.allowed, false, "setExecutionHalted(true) must block evaluatePreTradeRiskGate with default options");
+    assert.match(gateHalted.reason ?? "", /EXECUTION_HALTED/);
+
+    const slipHalted = await dispatchBrokerOrder(validRequest);
+    assert.equal(slipHalted.status, "REJECTED", "setExecutionHalted(true) must reject dispatchBrokerOrder with default options");
+    assert.match(slipHalted.rejectionReason ?? "", /EXECUTION_HALTED/);
+
+    // Verify /api/signals POST lock/unlock reports resolveExecutionMode() dynamically
+    process.env.HYPERION_EXECUTION_MODE = "LIVE";
+    process.env.HYPERION_LIVE_ARM_TOKEN = "live-arm-token-at-least-16-chars";
+    delete process.env.HYPERION_ADMIN_TOKEN;
+
+    const lockRes = await postSignalsRoute(
+      new NextRequest("http://127.0.0.1/api/signals", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "EMERGENCY_LOCK" }),
+      })
+    );
+    assert.equal(lockRes.status, 200);
+    const lockJson = await lockRes.json();
+    assert.equal(lockJson.executionMode, "LIVE");
+    assert.equal(lockJson.executionLocked, true);
+
+    const unlockRes = await postSignalsRoute(
+      new NextRequest("http://127.0.0.1/api/signals", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "UNLOCK_EXECUTION" }),
+      })
+    );
+    assert.equal(unlockRes.status, 200);
+    const unlockJson = await unlockRes.json();
+    assert.equal(unlockJson.executionMode, "LIVE");
+    assert.equal(unlockJson.executionLocked, false);
+
+    delete process.env.HYPERION_EXECUTION_MODE;
+    delete process.env.HYPERION_LIVE_ARM_TOKEN;
+
+    const fallbackRes = await postSignalsRoute(
+      new NextRequest("http://127.0.0.1/api/signals", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "UNLOCK_EXECUTION" }),
+      })
+    );
+    const fallbackJson = await fallbackRes.json();
+    assert.equal(fallbackJson.executionMode, "PAPER_SHADOW");
+  } finally {
+    setExecutionHalted(false);
+    resetOrderIdempotencyCacheForTests();
+    if (prevExecMode === undefined) delete process.env.HYPERION_EXECUTION_MODE;
+    else process.env.HYPERION_EXECUTION_MODE = prevExecMode;
+    if (prevArmToken === undefined) delete process.env.HYPERION_LIVE_ARM_TOKEN;
+    else process.env.HYPERION_LIVE_ARM_TOKEN = prevArmToken;
+  }
+});
+
+test("HYP-102: POST /api/signals fallthrough & SYNC_GAIA_TICKER_SIGNALS enforce authorizeAdminRequest", async () => {
+  const prevAdminToken = process.env.HYPERION_ADMIN_TOKEN;
+  const prevNodeEnv = process.env.NODE_ENV;
+  try {
+    // 1. When HYPERION_ADMIN_TOKEN is configured, unauthenticated fallthrough & SYNC requests must return 401
+    process.env.HYPERION_ADMIN_TOKEN = "hyp-102-secret-token-xyz";
+
+    const unauthFallthrough = await postSignalsRoute(
+      new NextRequest("http://localhost:3000/api/signals", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ticker: "SPY", spotPrice: 740 }),
+      })
+    );
+    assert.equal(unauthFallthrough.status, 401, "Expected 401 for unauthenticated fallthrough POST /api/signals");
+
+    const unauthSync = await postSignalsRoute(
+      new NextRequest("http://localhost:3000/api/signals", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "SYNC_GAIA_TICKER_SIGNALS",
+          ticker: "SPY",
+          spotPrice: 740,
+          isHistoricalBackfill: true,
+        }),
+      })
+    );
+    assert.equal(unauthSync.status, 401, "Expected 401 for unauthenticated SYNC_GAIA_TICKER_SIGNALS");
+
+    const unauthRegister = await postSignalsRoute(
+      new NextRequest("http://localhost:3000/api/signals", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "REGISTER_TRACKED_TICKER", ticker: "SPY" }),
+      })
+    );
+    assert.equal(unauthRegister.status, 401, "Expected 401 for unauthenticated REGISTER_TRACKED_TICKER");
+
+    // 2. Positive auth check: valid admin token passes the auth gate
+    const authSync = await postSignalsRoute(
+      new NextRequest("http://localhost:3000/api/signals", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-hyperion-admin-token": "hyp-102-secret-token-xyz",
+        },
+        body: JSON.stringify({
+          action: "SYNC_GAIA_TICKER_SIGNALS",
+          ticker: "SPY",
+          spotPrice: 740,
+          sessionDate: "2020-01-02",
+          isHistoricalBackfill: true,
+        }),
+      })
+    );
+    assert.equal(authSync.status, 200, "Expected 200 for authenticated SYNC_GAIA_TICKER_SIGNALS");
+
+    const authFallthrough = await postSignalsRoute(
+      new NextRequest("http://localhost:3000/api/signals", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-hyperion-admin-token": "hyp-102-secret-token-xyz",
+        },
+        body: JSON.stringify({
+          ticker: "SPY",
+          spotPrice: 740,
+          isHistoricalBackfill: true,
+          nowEt: "2026-11-17T15:00:00Z",
+        }),
+      })
+    );
+    assert.notEqual(authFallthrough.status, 401, "Authenticated fallthrough must pass auth gate");
+    assert.notEqual(authFallthrough.status, 403, "Authenticated fallthrough must pass auth gate");
+
+    // 3. In NODE_ENV=production with HYPERION_ADMIN_TOKEN unset, fail closed with 403
+    delete process.env.HYPERION_ADMIN_TOKEN;
+    (process.env as Record<string, string | undefined>).NODE_ENV = "production";
+
+    const prodFallthrough = await postSignalsRoute(
+      new NextRequest("http://localhost:3000/api/signals", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ticker: "SPY", spotPrice: 740 }),
+      })
+    );
+    assert.equal(prodFallthrough.status, 403, "Expected 403 for fallthrough POST /api/signals in production without token");
+
+    const prodSync = await postSignalsRoute(
+      new NextRequest("http://localhost:3000/api/signals", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "SYNC_GAIA_TICKER_SIGNALS", ticker: "SPY", spotPrice: 740 }),
+      })
+    );
+    assert.equal(prodSync.status, 403, "Expected 403 for SYNC_GAIA_TICKER_SIGNALS in production without token");
+  } finally {
+    if (prevAdminToken === undefined) delete process.env.HYPERION_ADMIN_TOKEN;
+    else process.env.HYPERION_ADMIN_TOKEN = prevAdminToken;
+    (process.env as Record<string, string | undefined>).NODE_ENV = prevNodeEnv;
+  }
+});
+
+test("HYP-103: ExecutionAdapter compliance, dynamic env rotation, non-FILLED slip zeroing, pollOrderStatus & reconciliation", async () => {
+  const adapters: ExecutionAdapter[] = [simBroker, robinhoodBroker, tradierBroker];
+  assert.equal(adapters.length, 3);
+  assert.equal(simBroker.broker, "INSTITUTIONAL_SIMULATOR");
+  assert.equal(robinhoodBroker.broker, "ROBINHOOD");
+  assert.equal(tradierBroker.broker, "TRADIER");
+  assert.equal(simBroker.isConfigured(), true);
+
+  const prevRhToken = process.env.ROBINHOOD_BEARER_TOKEN;
+  const prevRhAuth = process.env.ROBINHOOD_AUTH_TOKEN;
+  const prevTradKey = process.env.TRADIER_API_KEY;
+  const prevTradToken = process.env.TRADIER_ACCESS_TOKEN;
+  const prevTradAcct = process.env.TRADIER_ACCOUNT_ID;
+  const originalFetch = globalThis.fetch;
+
+  const nowEt = new Date("2026-12-01T15:00:00Z"); // 10:00 AM ET
+  const quoteTs = Math.floor(nowEt.getTime() / 1000) - 2;
+  const validReq = {
+    ticker: "SPY",
+    symbol: "SPY261201C00740000",
+    action: "BUY_TO_OPEN" as const,
+    contractsQty: 1 as const,
+    orderType: "LIMIT" as const,
+    limitPrice: 0.64,
+    nowEt,
+    quote: {
+      symbol: "SPY261201C00740000",
+      ticker: "SPY",
+      strike: 740,
+      expiration: "2026-12-01",
+      optionType: "CALL" as const,
+      bid: 0.60,
+      ask: 0.64,
+      bidSize: 50,
+      askSize: 50,
+      lastPrice: 0.62,
+      midPrice: 0.62,
+      spread: 0.04,
+      spreadPct: 0.04 / 0.64,
+      impliedVol: 0.16,
+      delta: 0.35,
+      gamma: 0.04,
+      theta: -0.1,
+      timestamp: quoteTs,
+      exchange: "CBOE",
+      source: "REALTIME_NBBO_SYNCHRONIZED" as const,
+    },
+  };
+
+  resetOrderIdempotencyCacheForTests();
+  simBroker.resetForTests();
+
+  try {
+    // 1. Dynamic env reads (rotating process.env at runtime flips isConfigured() on module singletons)
+    delete process.env.ROBINHOOD_BEARER_TOKEN;
+    delete process.env.ROBINHOOD_AUTH_TOKEN;
+    delete process.env.TRADIER_API_KEY;
+    delete process.env.TRADIER_ACCESS_TOKEN;
+    delete process.env.TRADIER_ACCOUNT_ID;
+    assert.equal(robinhoodBroker.isConfigured(), false);
+    assert.equal(tradierBroker.isConfigured(), false);
+
+    process.env.ROBINHOOD_BEARER_TOKEN = "rh-rotated-token-1";
+    assert.equal(robinhoodBroker.isConfigured(), true);
+    delete process.env.ROBINHOOD_BEARER_TOKEN;
+    assert.equal(robinhoodBroker.isConfigured(), false);
+
+    process.env.TRADIER_API_KEY = "trad-rotated-key-1";
+    process.env.TRADIER_ACCOUNT_ID = "VA123456";
+    assert.equal(tradierBroker.isConfigured(), true);
+
+    // 2. Rejected slip (buildRejectedSlip via pre-trade gate) strictly reports filledQty=0, filledPrice=0, outlay=0
+    const rejectedSlip = await dispatchBrokerOrder(validReq, { executionHalted: true });
+    assert.equal(rejectedSlip.status, "REJECTED");
+    assert.equal(rejectedSlip.filledQty, 0);
+    assert.equal(rejectedSlip.filledPrice, 0);
+    assert.equal(rejectedSlip.totalOutlayOrProceeds, 0);
+
+    // 3. Tradier SUBMITTED vs FILLED vs CANCELLED accounting + dynamic env pass-through via dispatchBrokerOrder
+    const seenAuthHeaders: string[] = [];
+    let mockMode: "tradier_submitted" | "tradier_filled" | "tradier_cancelled" | "rh_submitted" | "rh_filled" =
+      "tradier_submitted";
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization ?? "";
+      seenAuthHeaders.push(auth);
+
+      if (url.includes("api.tradier.com") && init?.method === "POST") {
+        if (mockMode === "tradier_submitted") {
+          return new Response(
+            JSON.stringify({ order: { id: 9001, status: "submitted" } }),
+            { status: 200 }
+          );
+        }
+        if (mockMode === "tradier_cancelled") {
+          return new Response(
+            JSON.stringify({ order: { id: 9002, status: "canceled" } }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            order: { id: 9003, status: "filled", exec_quantity: 1, avg_fill_price: 0.63 },
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (url.includes("api.tradier.com") && url.includes("/orders/")) {
+        return new Response(
+          JSON.stringify({
+            order: { id: 9001, status: "filled", exec_quantity: 1, avg_fill_price: 0.62 },
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (url.includes("api.tradier.com") && url.includes("/positions")) {
+        return new Response(
+          JSON.stringify({
+            positions: { position: { symbol: "SPY261201C00740000", quantity: 1 } },
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (url.includes("api.robinhood.com") && init?.method === "POST") {
+        if (mockMode === "rh_submitted") {
+          return new Response(
+            JSON.stringify({ id: "rh-ord-1", state: "confirmed", price: "0.64" }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: "rh-ord-2",
+            state: "filled",
+            processed_quantity: "1.0000",
+            average_price: "0.61",
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (url.includes("api.robinhood.com") && url.includes("/options/orders/")) {
+        return new Response(
+          JSON.stringify({
+            id: "rh-ord-1",
+            state: "filled",
+            processed_quantity: "1.0000",
+            average_price: "0.62",
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (url.includes("api.robinhood.com") && url.includes("/options/positions/")) {
+        return new Response(
+          JSON.stringify({
+            results: [{ option_symbol: "SPY261201C00740000", quantity: "2.0000" }],
+          }),
+          { status: 200 }
+        );
+      }
+
+      return new Response(JSON.stringify({ error: "unexpected url" }), { status: 500 });
+    }) as typeof fetch;
+
+    const liveTradierEnv = {
+      HYPERION_EXECUTION_MODE: "LIVE",
+      HYPERION_LIVE_ARM_TOKEN: "arm-token-long-enough-1234",
+      TRADIER_API_KEY: "tradier-live-key-rotated",
+      TRADIER_ACCOUNT_ID: "VA999999",
+    };
+
+    mockMode = "tradier_submitted";
+    const tradSubmitted = await dispatchBrokerOrder(validReq, { env: liveTradierEnv });
+    assert.equal(tradSubmitted.broker, "TRADIER");
+    assert.equal(tradSubmitted.status, "SUBMITTED");
+    assert.equal(tradSubmitted.filledQty, 0, "SUBMITTED order must report filledQty=0");
+    assert.equal(tradSubmitted.filledPrice, 0, "SUBMITTED order must report filledPrice=0");
+    assert.equal(tradSubmitted.totalOutlayOrProceeds, 0, "SUBMITTED order must report totalOutlayOrProceeds=0");
+    assert.equal(seenAuthHeaders[seenAuthHeaders.length - 1], "Bearer tradier-live-key-rotated");
+
+    mockMode = "tradier_cancelled";
+    const tradCancelled = await dispatchBrokerOrder(validReq, { env: liveTradierEnv });
+    assert.equal(tradCancelled.status, "CANCELLED");
+    assert.equal(tradCancelled.filledQty, 0);
+    assert.equal(tradCancelled.filledPrice, 0);
+    assert.equal(tradCancelled.totalOutlayOrProceeds, 0);
+
+    mockMode = "tradier_filled";
+    const tradFilled = await dispatchBrokerOrder(validReq, { env: liveTradierEnv });
+    assert.equal(tradFilled.status, "FILLED");
+    assert.equal(tradFilled.filledQty, 1);
+    assert.equal(tradFilled.filledPrice, 0.63);
+    assert.equal(tradFilled.totalOutlayOrProceeds, 63);
+
+    // 4. Tradier pollOrderStatus & reconcileBrokerPositions
+    const tradPolled = await tradierBroker.pollOrderStatus("9001", liveTradierEnv);
+    assert.equal(tradPolled.status, "FILLED");
+    assert.equal(tradPolled.filledQty, 1);
+    assert.equal(tradPolled.avgFillPrice, 0.62);
+
+    const tradInSync = await tradierBroker.reconcileBrokerPositions(
+      [{ symbol: "SPY261201C00740000", qty: 1 }],
+      liveTradierEnv
+    );
+    assert.equal(tradInSync.inSync, true);
+    assert.equal(tradInSync.discrepancies.length, 0);
+
+    const tradMissing = await tradierBroker.reconcileBrokerPositions(
+      [
+        { symbol: "SPY261201C00740000", qty: 1 },
+        { symbol: "QQQ261201P00600000", qty: 1 },
+      ],
+      liveTradierEnv
+    );
+    assert.equal(tradMissing.inSync, false);
+    assert.equal(tradMissing.discrepancies[0].issue, "MISSING_AT_BROKER");
+
+    // 5. Robinhood SUBMITTED vs FILLED + pollOrderStatus + QTY_MISMATCH reconciliation
+    const liveRhEnv = {
+      HYPERION_EXECUTION_MODE: "LIVE",
+      HYPERION_LIVE_ARM_TOKEN: "arm-token-long-enough-1234",
+      ROBINHOOD_BEARER_TOKEN: "rh-live-key-rotated",
+    };
+
+    mockMode = "rh_submitted";
+    const rhSubmitted = await dispatchBrokerOrder(validReq, { env: liveRhEnv });
+    assert.equal(rhSubmitted.broker, "ROBINHOOD");
+    assert.equal(rhSubmitted.status, "SUBMITTED");
+    assert.equal(rhSubmitted.filledQty, 0);
+    assert.equal(rhSubmitted.filledPrice, 0);
+    assert.equal(rhSubmitted.totalOutlayOrProceeds, 0);
+    assert.equal(seenAuthHeaders[seenAuthHeaders.length - 1], "Bearer rh-live-key-rotated");
+
+    mockMode = "rh_filled";
+    const rhFilled = await dispatchBrokerOrder(validReq, { env: liveRhEnv });
+    assert.equal(rhFilled.status, "FILLED");
+    assert.equal(rhFilled.filledQty, 1);
+    assert.equal(rhFilled.filledPrice, 0.61);
+    assert.equal(rhFilled.totalOutlayOrProceeds, 61);
+
+    const rhPolled = await robinhoodBroker.pollOrderStatus("rh-ord-1", liveRhEnv);
+    assert.equal(rhPolled.status, "FILLED");
+    assert.equal(rhPolled.filledQty, 1);
+    assert.equal(rhPolled.avgFillPrice, 0.62);
+
+    const rhMismatch = await robinhoodBroker.reconcileBrokerPositions(
+      [{ symbol: "SPY261201C00740000", qty: 1 }],
+      liveRhEnv
+    );
+    assert.equal(rhMismatch.inSync, false);
+    assert.equal(rhMismatch.discrepancies[0].issue, "QTY_MISMATCH");
+
+    // 6. InstitutionalSimulatedBroker pollOrderStatus & reconcileBrokerPositions
+    const simSlip = await simBroker.executeOrder(validReq);
+    assert.equal(simSlip.status, "FILLED");
+    assert.equal(simSlip.filledQty, 1);
+
+    const simPolled = await simBroker.pollOrderStatus(simSlip.brokerOrderId);
+    assert.equal(simPolled.status, "FILLED");
+    assert.equal(simPolled.filledQty, 1);
+
+    const simSync = await simBroker.reconcileBrokerPositions([
+      { symbol: "SPY261201C00740000", qty: 1 },
+    ]);
+    assert.equal(simSync.inSync, true);
+
+    const simPhantom = await simBroker.reconcileBrokerPositions([]);
+    assert.equal(simPhantom.inSync, false);
+    assert.equal(simPhantom.discrepancies[0].issue, "PHANTOM_AT_BROKER");
+  } finally {
+    globalThis.fetch = originalFetch;
+    simBroker.resetForTests();
+    resetOrderIdempotencyCacheForTests();
+    if (prevRhToken === undefined) delete process.env.ROBINHOOD_BEARER_TOKEN;
+    else process.env.ROBINHOOD_BEARER_TOKEN = prevRhToken;
+    if (prevRhAuth === undefined) delete process.env.ROBINHOOD_AUTH_TOKEN;
+    else process.env.ROBINHOOD_AUTH_TOKEN = prevRhAuth;
+    if (prevTradKey === undefined) delete process.env.TRADIER_API_KEY;
+    else process.env.TRADIER_API_KEY = prevTradKey;
+    if (prevTradToken === undefined) delete process.env.TRADIER_ACCESS_TOKEN;
+    else process.env.TRADIER_ACCESS_TOKEN = prevTradToken;
+    if (prevTradAcct === undefined) delete process.env.TRADIER_ACCOUNT_ID;
+    else process.env.TRADIER_ACCOUNT_ID = prevTradAcct;
+  }
 });

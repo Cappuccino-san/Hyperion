@@ -1,12 +1,17 @@
 import { NextRequest, NextResponse } from "next/server";
 import { authorizeAdminRequest } from "@/lib/adminAuth";
-import { isValidDiscordWebhookUrl } from "@/lib/discordWebhook";
+import {
+  DISCORD_DEDUP_TTL_MS,
+  DiscordAlertDedupCache,
+  MAX_DISCORD_DEDUP_ENTRIES,
+  isValidDiscordWebhookUrl,
+} from "@/lib/discordWebhook";
 import { isDiscordTickerAllowed } from "@/lib/execution/discordGateway";
 
-interface CachedEvent {
-  timestamp: number;
-}
-const dispatchedAlertsCache = new Map<string, CachedEvent>();
+const dispatchedAlertsCache = new DiscordAlertDedupCache(
+  MAX_DISCORD_DEDUP_ENTRIES,
+  DISCORD_DEDUP_TTL_MS
+);
 
 interface DiscordAlertRequestBody {
   webhookUrl?: string;
@@ -77,9 +82,7 @@ export async function POST(req: NextRequest) {
 
     // 2. Webhook Idempotency & Deduplication Guard (stamped only after HTTP 2xx)
     if (body.eventId) {
-      const nowMs = Date.now();
-      const existing = dispatchedAlertsCache.get(body.eventId);
-      if (existing && nowMs - existing.timestamp < 3600_000) {
+      if (dispatchedAlertsCache.isDuplicate(body.eventId)) {
         return NextResponse.json({
           ignored: true,
           reason: "Duplicate eventId already dispatched.",
@@ -510,11 +513,7 @@ export async function POST(req: NextRequest) {
     }
 
     if (body.eventId) {
-      dispatchedAlertsCache.set(body.eventId, { timestamp: Date.now() });
-      if (dispatchedAlertsCache.size > 2000) {
-        const oldestKey = dispatchedAlertsCache.keys().next().value;
-        if (oldestKey) dispatchedAlertsCache.delete(oldestKey);
-      }
+      dispatchedAlertsCache.record(body.eventId);
     }
 
     return NextResponse.json({ success: true, timestamp: new Date().toISOString() });
