@@ -1,7 +1,7 @@
 # ------------------------------------------------------------------------------
 # Base Image: Lightweight Alpine with C library compatibility
 # ------------------------------------------------------------------------------
-FROM node:20-alpine AS base
+FROM node:25-alpine AS base
 WORKDIR /app
 RUN apk add --no-cache libc6-compat
 
