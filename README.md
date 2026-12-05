@@ -1,6 +1,54 @@
-# Hyperion — Quant Options, PDE Flow-VWAP & Gamma Intelligence Terminal
+# Hyperion: Quant Options, Spectral PDE Flow-VWAP & Gamma Intelligence Terminal
+
+[![Hyperion CI](https://github.com/Cappuccino-san/Hyperion/actions/workflows/ci.yml/badge.svg)](https://github.com/Cappuccino-san/Hyperion/actions/workflows/ci.yml)
+[![Node.js 20+](https://img.shields.io/badge/node-20+-339933.svg?logo=nodedotjs&logoColor=white)](https://nodejs.org/)
+[![TypeScript 5.6](https://img.shields.io/badge/typescript-5.6-3178C6.svg?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![Next.js 14](https://img.shields.io/badge/next.js-14.2-000000.svg?logo=nextdotjs&logoColor=white)](https://nextjs.org/)
+[![React 18](https://img.shields.io/badge/react-18.3-61DAFB.svg?logo=react&logoColor=black)](https://react.dev/)
+[![Three.js](https://img.shields.io/badge/three.js-0.186-000000.svg?logo=threedotjs&logoColor=white)](https://threejs.org/)
+[![Docker](https://img.shields.io/badge/docker-ready-2496ED.svg?logo=docker&logoColor=white)](Dockerfile)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Execution Mode: PAPER_SHADOW](https://img.shields.io/badge/Execution_Mode-PAPER__SHADOW-2E8B57.svg)](#jane-street-pde--rth-session-invariants-mandatory)
 
 **Hyperion** is a real-time institutional options positioning, Spectral PDE Flow-Gamma VWAP, and autonomous paper/shadow execution terminal built with Next.js 14, TypeScript, Tailwind CSS, Zustand, and Three.js. It ingests live CBOE delayed option chains, Tradier Tier-1 NBBO quotes, and Yahoo Finance intraday bars to compute dealer hedging surfaces (**GEX**, **VEX**, **DEX**, **Charm**), causal **Boundary Flux** regimes, and strictly risk-bounded intraday setups.
+
+---
+
+## Quickstart
+
+Hyperion runs out of the box in fail-closed `PAPER_SHADOW` mode on live CBOE delayed chains and Yahoo Finance intraday bars with **zero required API keys**.
+
+### 1. Local Development (Node.js 20+)
+
+```bash
+git clone https://github.com/Cappuccino-san/Hyperion.git
+cd Hyperion
+npm ci
+cp .env.example .env.local
+npm run dev
+```
+
+Open [http://localhost:3000](http://localhost:3000) (or jump directly to `/gaia`, `/quad`, `/scanner`, `/recap`, or `/guide`).
+
+### 2. Offline Verification & Invariant Harness
+
+Run the full typecheck, zero-warning linter, 18 parallel unit suites, and 175-check institutional execution invariant audit 100% offline:
+
+```bash
+npx tsc --noEmit
+npm run lint
+npm test
+```
+
+### 3. Docker Compose (Non-Root Production Stack)
+
+```bash
+# Start production web terminal (http://localhost:3000, healthcheck on /api/health)
+docker compose up --build -d
+
+# Start web terminal + optional background post-market audit daemon
+docker compose --profile audit up --build -d
+```
 
 ---
 
@@ -15,6 +63,7 @@ flowchart LR
   end
 
   subgraph Server["Next.js 14 Server & Execution Leader"]
+    Env["Fail-Fast Zod Env Guard (lib/env.ts)"]
     API["10 App Router APIs (app/api/*)"]
     Daemon["RTH Live Bot Daemon (instrumentation.ts / lib/liveBotDaemon.ts)"]
     Lease["Cross-Process Single-Leader Lease (lib/executionLease.ts)"]
@@ -36,6 +85,7 @@ flowchart LR
     UI["Cockpit Views (Heatmap 2D/3D, Quad, Gaia + Zero HUD, Scanner, Recap)"]
   end
 
+  Env --> Daemon
   CBOE --> API
   Tradier --> API
   Yahoo --> API
@@ -57,7 +107,7 @@ flowchart LR
 
 ---
 
-## Core Views & Capabilities
+## Core Views & Engineering Differentiation
 
 ### 1. Heatmap (`/` — 2D Grid & Lazy Three.js 3D Surface)
 - **Multi-Expiration Exposure Matrix:** Virtualized strike-by-expiration matrix across `All exp`, `0DTE / Next exp`, `This week`, `OPEX`, and individual expiration dates with dynamic filtered summary metrics (`lib/filteredSummaryMetrics.ts`).
@@ -110,16 +160,20 @@ Hyperion enforces the following hard safety and quantitative invariants across s
 4. **PDE + Structural Wall Confluence:** Entries require Boundary Flux alignment ($\chi$, $J_{\text{net}}$, $\text{Pe}$), $\ge 1.5\text{R}$ room to the target wall, and $\ge \$1.25$ clearance from opposing walls. Exits trigger within $\$0.25$ of structural target walls with progressive 50%/75% stop ratchets.
 5. **Expired Contract Firewall:** Never select contracts with `dte < 0`, `expiration < todayEt`, or crossed/illiquid NBBO quotes (`bid > ask` or spread > 25%).
 6. **Strict Small-Account Sizing (`<= $100` / 1-Contract Cap):** Hard capital outlay ceiling of `<= $100.00` (ask `<= $0.99`, 1 contract) with realistic Ask-in / Bid-out execution accounting and global single-slot ticker mutex.
-7. **Fail-Closed Execution Safety:** `HYPERION_EXECUTION_MODE` defaults strictly to `PAPER_SHADOW`. Live brokerage dispatch requires explicit arming (`LIVE_BROKER` + `HYPERION_LIVE_ARM_TOKEN`) and honors both `isExecutionHalted` and `executionHalted` kill-switch states.
+7. **Fail-Closed Execution & Startup Validation:** `HYPERION_EXECUTION_MODE` defaults strictly to `PAPER_SHADOW`. Live brokerage dispatch requires explicit arming (`HYPERION_EXECUTION_MODE=LIVE` + `>=16`-char `HYPERION_LIVE_ARM_TOKEN` + configured broker credentials) enforced both at boot via `lib/env.ts` (Zod) and per order in `lib/brokerExecution.ts`, honoring both `isExecutionHalted` and `executionHalted` kill-switch states.
 
 ---
 
 ## Project Structure
 
 ```text
-├── .github/workflows/
-│   └── ci.yml                       # GitHub Actions CI: tsc, lint (--max-warnings 0), npm test, next build
-├── instrumentation.ts               # Next.js server boot hook: cold-start hydration & live RTH daemon
+├── .github/
+│   ├── ISSUE_TEMPLATE/              # Structured bug report & feature request templates
+│   ├── workflows/ci.yml             # GitHub Actions CI: Gitleaks secret sweep + tsc, lint, test, build
+│   ├── dependabot.yml               # Weekly npm, github-actions & docker dependency updates
+│   └── pull_request_template.md     # Execution-safety invariant checklist & verification matrix
+├── .pre-commit-config.yaml          # Local Gitleaks secret blocking & YAML hygiene hooks
+├── instrumentation.ts               # Server boot hook: Zod env validation, cold-start hydration & live RTH daemon
 ├── app/
 │   ├── api/
 │   │   ├── discord/route.ts         # Guarded Discord alert webhook dispatcher (admin auth + 1h dedup)
@@ -142,17 +196,7 @@ Hyperion enforces the following hard safety and quantitative invariants across s
 │   └── page.tsx                     # Primary terminal shell (lazy-loaded non-active views)
 ├── components/
 │   ├── chart/                       # FlowGammaVwapOverlay & TradeExecutionMarkersOverlay
-│   ├── gaia/
-│   │   ├── constants.ts             # Shared GAIA_CHART_PAD_LEFT=24, RIGHT_AXIS=116, MIN_SEP=15
-│   │   ├── math/                    # viewportProjection.ts, labelCollision.ts, gaiaDatasetBuilder.ts
-│   │   ├── layers/                  # FlowVwapBandsLayer, FluxHistogramLayer, ServerExecutionMarkersLayer
-│   │   ├── CallLogPanel.tsx         # Memoized LIVE | SHADOW Call Log wrapper
-│   │   ├── GaiaCallPutBiasHud.tsx   # Zero Tactical HUD & X-axis-locked THE CALL ribbon
-│   │   ├── GaiaControlHeader.tsx    # Scheme selector, ticker loader, Greek/exp/scope/zoom toolbar
-│   │   ├── GaiaMtfDivergenceStrip.tsx # Non-occluding 5m|30m|2H|1D|1W divergence strip
-│   │   ├── GaiaPreChartTelemetryStrip.tsx # Dual King pills, King Trap guardrail, MA & book readouts
-│   │   ├── PrzmTacticalHud.tsx      # Top deck, call ledger evaluation & public scoreboard
-│   │   └── useGaiaLivePolling.ts    # Abort-safe live polling, URL sync & 800ms tick updates
+│   ├── gaia/                        # Gaia HUD, Zero tactical telemetry, SVG layers & viewport math
 │   ├── header/                      # TopNavBar, TickerNav (50+ tickers), SpotDisplay
 │   ├── heatmap/                     # Virtualized 2D HeatmapTable & lazy Three.js Surface3DView
 │   ├── intraday/                    # IntradayChart & admin-aware AlertsFeed
@@ -163,17 +207,8 @@ Hyperion enforces the following hard safety and quantitative invariants across s
 │   ├── useDashboardStore.ts         # Composed Zustand store + secret-hygiene storage persistence
 │   └── slices/                      # types.ts, uiPrefsSlice.ts, executionSlice.ts, marketDataSlice.ts
 ├── lib/
-│   ├── execution/
-│   │   ├── scoring/                 # barFeatures.ts, btoVetoGates.ts, flowTriggerTracker.ts, walkForwardCalibration.ts
-│   │   ├── bracketStateMachine.ts   # Deterministic OCO bracket & 15:55 MOC lifecycle FSM
-│   │   ├── contractRouter.ts        # Small-account contract selector, expired firewall & SPXW->SPY proxy
-│   │   ├── discordGateway.ts        # BTO/STC alert formatting & backfill suppression firewall
-│   │   ├── ledgerCommit.ts          # Atomic ledger updates & post-trade state transitions
-│   │   ├── optionPricing.ts         # Black-Scholes IV calibration & live NBBO bid/ask pricing
-│   │   ├── pnlAccounting.ts         # Ask-in / Bid-out P&L & MFE/MAE reconciliation
-│   │   ├── profitRatchet.ts         # 50%/75% progressive stop ratchets & wall-proximity exits
-│   │   ├── signalScoring.ts         # Barrel re-export for modular signal scoring pipeline
-│   │   └── types.ts                 # Shared execution & signal types
+│   ├── env.ts                       # Centralized fail-fast Zod schema covering all 28 runtime env vars
+│   ├── execution/                   # Modular scoring, bracket FSM, contract router, pricing & P&L
 │   ├── adminAuth.ts                 # Fail-closed HYPERION_ADMIN_TOKEN request authorization
 │   ├── agenticSupervisor.ts         # Drawdown throttling, counterfactual attribution & IC weight decay
 │   ├── alphaScorer.ts               # Causal [D-10, D-1] expectancy scoring & microstructural regimes
@@ -200,7 +235,7 @@ Hyperion enforces the following hard safety and quantitative invariants across s
 │   ├── zeroFlowFilter.ts            # 4-stage put-hedge noise filter & OPRA print adapter
 │   ├── zeroRegimeSwitcher.ts        # Causal FOLLOW/FADE/SIT_OUT switcher & 1DTE Toll Shield
 │   ├── zeroShadowLedger.ts          # Isolated Zero Shadow paper-trading ledger
-│   └── __tests__/                   # 17 parallel node:test unit & regression suites
+│   └── __tests__/                   # 18 parallel node:test unit, env-parity & regression suites
 ├── scripts/
 │   ├── verifyExecutionInvariants.ts # 175-check institutional execution invariant audit harness
 │   ├── autoImprovementDaemon.ts     # Background post-market audit & retention pruning daemon
@@ -215,95 +250,90 @@ Hyperion enforces the following hard safety and quantitative invariants across s
 
 ---
 
-## Environment Variables (`.env.example`)
+## Environment Variables & Configuration
 
-Copy `.env.example` to `.env.local` for local development. Hyperion works out of the box on live CBOE delayed chains + Yahoo Finance intraday bars with zero required secrets.
+Bootstrap your local environment from `.env.example`:
 
-### Execution Safety & Access Control
+```bash
+cp .env.example .env.local
+```
+
+All **28 runtime environment variables** are validated at Node.js server startup by [`lib/env.ts`](lib/env.ts) (Zod) with zero-drift parity enforced in CI by [`lib/__tests__/envValidation.test.ts`](lib/__tests__/envValidation.test.ts). Hyperion runs cleanly with zero secrets configured (defaulting strictly to `PAPER_SHADOW` mode) and fails fast on malformed URLs, unpaired credentials, or unarmed `LIVE` startup attempts.
+
+### Execution Safety & Access Control (4 keys)
 
 | Variable | Default | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `HYPERION_EXECUTION_MODE` | `PAPER_SHADOW` | Optional | **Strictly fail-closed.** Defaults to `PAPER_SHADOW`. Live broker routing requires `LIVE_BROKER` + valid arming token. |
-| `HYPERION_EXECUTION_ROLE` | `leader` | Optional | Process role (`leader` runs the RTH signal daemon under a cross-process lease; `observer` stays read-only). |
-| `HYPERION_LIVE_ARM_TOKEN` | _(unset)_ | Live only | Explicit arming token required alongside `HYPERION_EXECUTION_MODE=LIVE_BROKER` to permit real broker orders. |
+| `HYPERION_EXECUTION_MODE` | `PAPER_SHADOW` | Optional | **Strictly fail-closed.** Accepts `PAPER_SHADOW` or `LIVE`. Live routing requires a `>=16`-char `HYPERION_LIVE_ARM_TOKEN` plus configured broker credentials. |
+| `HYPERION_EXECUTION_ROLE` | `auto` (`leader` in `.env.example`) | Optional | Process lease role (`leader`, `observer`, or `auto`). `leader` acquires the single-leader file lease; `observer` stays strictly read-only. |
+| `HYPERION_LIVE_ARM_TOKEN` | _(unset)_ | Live only | Explicit `>=16`-character arming token required alongside `HYPERION_EXECUTION_MODE=LIVE` to permit real broker orders. |
 | `HYPERION_ADMIN_TOKEN` | _(unset)_ | Prod rec. | Bearer / `x-hyperion-admin-token` secret guarding privileged mutations on `/api/signals` and `/api/discord`. Fails closed in production when unset. |
 
-### Market Data Feeds & Broker Adapters
+### Market Data & Historical Backtest Feeds (7 keys)
 
 | Variable | Default | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `TRADIER_API_KEY` | _(unset)_ | Optional | Tradier API key for Tier-1 real-time NBBO option chains and live spot ticks. |
+| `ALPACA_API_KEY` | _(unset)_ | Optional | Alpaca Market Data API key used by `scripts/audit100DayBacktest.ts` (Priority 1 5m RTH bar feed; requires matching secret). |
+| `ALPACA_API_SECRET` | _(unset)_ | Optional | Alpaca Market Data API secret paired with `ALPACA_API_KEY`. |
+| `APCA_API_KEY_ID` | _(unset)_ | Optional | Official Alpaca SDK alias for `ALPACA_API_KEY` (checked as fallback; requires matching secret). |
+| `APCA_API_SECRET_KEY` | _(unset)_ | Optional | Official Alpaca SDK alias for `ALPACA_API_SECRET`. |
+| `POLYGON_API_KEY` | _(unset)_ | Optional | Polygon.io API key for Priority 2 historical 5m RTH intraday bar ingestion in walk-forward backtests. |
+| `MASSIVE_API_KEY` | _(unset)_ | Optional | Massive market data API key alternative for Priority 2 historical 5m RTH intraday bar ingestion. |
+| `TRADIER_API_KEY` | _(unset)_ | Optional | Tradier API key for Tier-1 real-time NBBO option chains and live underlying spot ticks. |
+
+### Broker Execution Adapters (5 keys)
+
+| Variable | Default | Required | Description |
+| :--- | :--- | :--- | :--- |
 | `TRADIER_ACCESS_TOKEN` | _(unset)_ | Optional | Tradier OAuth access token for broker order execution & position reconciliation (`TradierApiClient`). |
-| `TRADIER_ACCOUNT_ID` | _(unset)_ | Optional | Tradier brokerage account identifier used by `TradierApiClient`. |
+| `TRADIER_ACCOUNT_ID` | _(unset)_ | Optional | Tradier brokerage account identifier used by `TradierApiClient` (requires `TRADIER_ACCESS_TOKEN` or `TRADIER_API_KEY`). |
 | `ROBINHOOD_BEARER_TOKEN` | _(unset)_ | Optional | Robinhood bearer token for `RobinhoodApiClient` adapter (read dynamically from env). |
 | `ROBINHOOD_AUTH_TOKEN` | _(unset)_ | Optional | Alternate Robinhood auth token fallback checked by `RobinhoodApiClient`. |
-| `ROBINHOOD_ACCOUNT_NUMBER` | _(unset)_ | Optional | Robinhood account number used for order routing & position reconciliation. |
+| `ROBINHOOD_ACCOUNT_NUMBER` | _(unset)_ | Optional | Robinhood brokerage account number used for order routing & position reconciliation. |
 
-### Durable Persistence & Cache
+### Durable Persistence & Local Cache (8 keys)
 
 | Variable | Default | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `UPSTASH_REDIS_REST_URL` | _(unset)_ | Optional | Upstash Redis REST endpoint (highest-priority durable KV backend). |
-| `UPSTASH_REDIS_REST_TOKEN` | _(unset)_ | Optional | Upstash Redis REST bearer token. |
-| `TURSO_DATABASE_URL` | _(unset)_ | Optional | Turso / libSQL HTTP endpoint for durable trade ledger, intraday cache & alpha priors. |
-| `TURSO_AUTH_TOKEN` | _(unset)_ | Optional | Turso authentication token. |
-| `DATABASE_URL` | _(unset)_ | Optional | Generic PostgreSQL or HTTP KV database URL fallback. |
-| `HYPERION_DB_HTTP_URL` | _(unset)_ | Optional | Custom HTTP KV proxy base URL for remote persistence sync. |
+| `UPSTASH_REDIS_REST_URL` | _(unset)_ | Optional | Upstash Redis REST endpoint (`https://...`, highest-priority durable KV backend; requires matching token). |
+| `UPSTASH_REDIS_REST_TOKEN` | _(unset)_ | Optional | Upstash Redis REST bearer token paired with `UPSTASH_REDIS_REST_URL`. |
+| `TURSO_DATABASE_URL` | _(unset)_ | Optional | Turso / libSQL endpoint (`libsql://...` or `https://...`) for durable trade ledger, intraday cache & alpha priors. |
+| `TURSO_AUTH_TOKEN` | _(unset)_ | Optional | Turso authentication token for the libSQL HTTP pipeline. |
+| `DATABASE_URL` | _(unset)_ | Optional | Generic PostgreSQL (`postgres://` / `postgresql://`), `libsql://`, or HTTP KV database URL fallback. |
+| `HYPERION_DB_HTTP_URL` | _(unset)_ | Optional | Custom HTTP KV proxy base URL (`https://...` or `http://...`) for remote persistence sync. |
 | `HYPERION_DB_HTTP_TOKEN` | _(unset)_ | Optional | Bearer token for the custom HTTP KV proxy. |
 | `HYPERION_CACHE_DIR` | `./.cache` | Optional | Override local disk cache directory (trade ledgers 14d retention, intraday 7d, append-only `dealer-flow-tape/`). |
 
-### Alerts, Recap & Background Daemons
+### Alerts, Session Recap & Background Daemons (4 keys)
 
 | Variable | Default | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `DISCORD_WEBHOOK_URL` | _(unset)_ | Optional | Default official Discord webhook URL (`https://discord.com/api/webhooks/...`) for structural & execution alerts. |
-| `SESSION_RECAP_PATH` | _(unset)_ | Optional | Optional custom path for reading/writing session recap archives. |
-| `HYPERION_BASE_URL` | `http://127.0.0.1:3000` | Optional | Base URL targeted by background audit/route verification scripts. |
-| `DAEMON_INTERVAL_MS` | _(default)_ | Optional | Polling interval override (in milliseconds) for background audit/daemon loops. |
+| `DISCORD_WEBHOOK_URL` | _(unset)_ | Optional | Official HTTPS Discord webhook URL (`https://discord.com/api/webhooks/...`) for structural & execution alerts (SSRF-allowlisted). |
+| `SESSION_RECAP_PATH` | _(unset)_ | Optional | Optional custom filesystem path for reading/writing session recap archives. |
+| `HYPERION_BASE_URL` | `http://127.0.0.1:3000` | Optional | Base URL targeted by background audit and live route verification scripts. |
+| `DAEMON_INTERVAL_MS` | `900000` | Optional | Polling interval override (integer `>= 1000` ms) for `scripts/autoImprovementDaemon.ts`. |
 
 ---
 
-## Getting Started
+## Testing, Linting & Secret Scanning
 
-### Prerequisites
-- **Node.js** `20+` (matches `Dockerfile` & `.github/workflows/ci.yml`)
-- **npm** `9+`
-
-### Local Development
+All **18 unit/regression suites** in `lib/__tests__/` execute concurrently via `npx tsx --test`, followed by the **175-check** institutional execution invariant harness. GitHub Actions CI also runs a full-history **Gitleaks** secret sweep on every push and pull request.
 
 ```bash
-git clone https://github.com/Cappuccino-san/Hyperion.git
-cd Hyperion
-npm install
-cp .env.example .env.local
-npm run dev
-```
-
-Open [http://localhost:3000](http://localhost:3000) (or jump straight to `/gaia`, `/quad`, `/scanner`, `/recap`, `/guide`).
-
----
-
-## Testing, Linting & Verification
-
-All 17 unit/regression suites in `lib/__tests__/` execute concurrently in a single cross-platform `npx tsx --test` invocation, followed by the 175-check execution invariant harness:
-
-```bash
-# Run all 17 unit suites (parallel node:test) + 175 execution invariants
+# Run all 18 unit suites (parallel node:test) + 175 execution invariants
 npm test
 
-# Run individual checks (identical to .github/workflows/ci.yml)
+# Run individual CI checks (identical to .github/workflows/ci.yml)
 npx tsc --noEmit
 npm run lint                  # next lint --max-warnings 0
-npm run test:unit             # All 17 lib/__tests__/*.test.ts files in parallel
-npm run test:invariants       # scripts/verifyExecutionInvariants.ts
+npm run test:env              # Zod env schema + .env.example zero-drift parity tests
+npm run test:unit             # All 18 lib/__tests__/*.test.ts suites in parallel
+npm run test:invariants       # scripts/verifyExecutionInvariants.ts (175 checks)
 npm run build                 # Production Next.js build
 
-# Targeted suite examples
-npm run test:execution-guards
-npm run test:viewport
-npm run test:zero
-npm run test:gaia-math
-npm run test:contract-router
+# Enable local pre-commit Gitleaks secret blocking
+pre-commit install
+pre-commit run --all-files
 
 # Background post-market attribution & audit daemon
 npm run daemon:audit
@@ -335,6 +365,18 @@ npm run build
 pm2 start ecosystem.config.js
 pm2 status
 ```
+
+---
+
+## Governance, Licensing & Standards
+
+- [LICENSE](LICENSE): MIT License.
+- [SECURITY.md](SECURITY.md): Security policy, fail-closed execution safety standards, private vulnerability disclosure procedure, and response SLAs.
+- [CONTRIBUTING.md](CONTRIBUTING.md): Local prerequisites, offline test/lint commands, quantitative invariant guidelines, branch naming, and PR requirements.
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md): Contributor Covenant v2.1.
+- [Issue Templates](.github/ISSUE_TEMPLATE/): Structured [bug report](.github/ISSUE_TEMPLATE/bug_report.md) and [feature request](.github/ISSUE_TEMPLATE/feature_request.md) templates.
+- [Pull Request Template](.github/pull_request_template.md): Execution-safety checklist and verification matrix.
+- [Dependabot Configuration](.github/dependabot.yml): Automated weekly security and dependency updates for `npm`, `github-actions`, and `docker`.
 
 ---
 
