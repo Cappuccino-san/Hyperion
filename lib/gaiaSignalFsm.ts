@@ -298,7 +298,7 @@ export class GaiaSignalFsm {
     const barEtDate =
       typeof bar.barTimestamp === "number" && bar.barTimestamp > 1e9
         ? getTodayEt(new Date(bar.barTimestamp > 1e11 ? bar.barTimestamp : bar.barTimestamp * 1000))
-        : this.currentSessionEtDate || undefined;
+        : this.currentSessionEtDate || "2026-11-18";
     const bounds = getSessionBoundsEt(barEtDate);
 
     // 1. Strict After-Hours & Pre-Market Firewall (< 09:30 ET, or >= RTH close when already flat)
@@ -1011,7 +1011,7 @@ export class GaiaSignalFsm {
     if (typeof resolvedEtMins === "number") this.lastEtMinsSeen = resolvedEtMins;
 
     // RTH Gate: Pre-market (etMins < rthOpenMins) and post-close (etMins >= rthCloseMins when flat) bars are strictly gated
-    const commitBounds = getSessionBoundsEt(barEtDate || this.currentSessionEtDate || undefined);
+    const commitBounds = getSessionBoundsEt(barEtDate || this.currentSessionEtDate || "2026-11-18");
     if (
       typeof resolvedEtMins === "number" &&
       (!commitBounds.isTradingDay ||

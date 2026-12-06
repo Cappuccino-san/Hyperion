@@ -708,7 +708,7 @@ export async function POST(req: NextRequest) {
       }
       const syncClock = getEtClockNow();
       if (!backfill && !syncClock.isWeekday) {
-        return NextResponse.json({ success: true, skipped: true, reason: "Market closed (weekend)" });
+        return NextResponse.json({ success: true, skipped: true, dispatchedCount: 0, reason: "Market closed (weekend)" });
       }
       if (!backfill && isExecutionHalted()) {
         return NextResponse.json({ success: true, skipped: true, executionLocked: true, reason: "Execution locked by pilot" });
