@@ -227,8 +227,11 @@ export async function fetchCboeDelayedChain(
     if (options?.allowStaleFallback && !options?.signal?.aborted) {
       const stale = cache.get(cboeSymbol);
       if (stale && Date.now() - stale.fetchedAtMs < CBOE_MAX_STALE_FALLBACK_MS) {
+        const ageSec = Math.round((Date.now() - stale.fetchedAtMs) / 1000);
         console.warn(
-          `[CBOE Feed] ${cboeSymbol} serving cached snapshot (${Math.round((Date.now() - stale.fetchedAtMs) / 1000)}s old) after transient error:`,
+          "[CBOE Feed] %s serving cached snapshot (%ss old) after transient error:",
+          cboeSymbol,
+          ageSec,
           err instanceof Error ? err.message : String(err)
         );
         return {
