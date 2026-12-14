@@ -6,7 +6,10 @@ import { getTodayEt, getSessionBoundsEt } from "./gaiaSessionGuards";
 import { getNowEtTime } from "./execution/optionPricing";
 import { computeTradeRealizedPnl } from "./execution/pnlAccounting";
 import { getPersistenceCacheDir } from "./persistenceStore";
-import { isValidDiscordWebhookUrl } from "./discordWebhook";
+import {
+  buildDiscordWebhookDispatchUrl,
+  isValidDiscordWebhookUrl,
+} from "./discordWebhook";
 
 export interface TradePerformanceItem {
   id: string;
@@ -319,7 +322,8 @@ export async function sendDailyPerformanceDiscordRecap(
       ],
     };
 
-    const res = await fetch(webhookUrl, {
+    const dispatchUrl = buildDiscordWebhookDispatchUrl(webhookUrl, { preserveWait: true });
+    const res = await fetch(dispatchUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),

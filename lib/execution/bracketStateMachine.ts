@@ -27,6 +27,10 @@ import {
   solveImpliedVol,
 } from "@/lib/execution/optionPricing";
 
+function isSafeRecordKey(key: string): boolean {
+  return key.length > 0 && key !== "__proto__" && key !== "constructor" && key !== "prototype";
+}
+
 function computeDteDays(expIso: string, sessionIso: string): number {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(expIso) || !/^\d{4}-\d{2}-\d{2}$/.test(sessionIso)) return 0;
   const [ey, em, ed] = expIso.split("-").map(Number);
@@ -83,6 +87,15 @@ export function evaluateActivePositionStepA(input: {
   } = input;
 
   let activePos: OptionTradePosition | null = input.activePos;
+  if (
+    !activePos ||
+    activePos === Object.prototype ||
+    !Object.prototype.hasOwnProperty.call(activePos, "id") ||
+    !isSafeRecordKey(normalizedTicker) ||
+    !isSafeRecordKey(positionKey)
+  ) {
+    return null;
+  }
   const sessionBounds = getSessionBoundsEt(sessionDate);
   const isEodCutoff = etTotalMinutes >= sessionBounds.eodFlatMins;
 
@@ -454,8 +467,12 @@ export function evaluateActivePositionStepA(input: {
     emittedAlerts.push(alert);
     store.alerts.push(alert);
     store.closedPositions.unshift(activePos!);
-    delete store.activePositions[normalizedTicker];
-    delete store.activePositions[positionKey];
+    if (isSafeRecordKey(normalizedTicker) && Object.prototype.hasOwnProperty.call(store.activePositions, normalizedTicker)) {
+      delete store.activePositions[normalizedTicker];
+    }
+    if (isSafeRecordKey(positionKey) && Object.prototype.hasOwnProperty.call(store.activePositions, positionKey)) {
+      delete store.activePositions[positionKey];
+    }
     activePos = null;
   };
 

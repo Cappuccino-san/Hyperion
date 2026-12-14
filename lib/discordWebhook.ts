@@ -1,13 +1,22 @@
 import { BoundedMap } from "./marketCache";
 
-const ALLOWED_DISCORD_WEBHOOK_HOSTS = new Set([
-  "discord.com",
-  "discordapp.com",
-  "ptb.discord.com",
-  "canary.discord.com",
-]);
+const DISCORD_WEBHOOK_PATH_CAPTURE_RE =
+  /^\/api\/(?:v(\d+)\/)?webhooks\/(\d+)\/([A-Za-z0-9_-]+)\/?$/;
 
-const DISCORD_WEBHOOK_PATH_RE = /^\/api\/(?:v\d+\/)?webhooks\/\d+\/[A-Za-z0-9_-]+\/?$/;
+function resolveAllowedDiscordApiBase(hostname: string): string | null {
+  switch (hostname.toLowerCase()) {
+    case "discord.com":
+      return "https://discord.com/api/";
+    case "discordapp.com":
+      return "https://discordapp.com/api/";
+    case "ptb.discord.com":
+      return "https://ptb.discord.com/api/";
+    case "canary.discord.com":
+      return "https://canary.discord.com/api/";
+    default:
+      return null;
+  }
+}
 
 function hasAllowedDiscordSearchParams(params: URLSearchParams): boolean {
   let valid = true;
@@ -33,8 +42,8 @@ export function isValidDiscordWebhookUrl(raw: string): boolean {
     if (parsed.port) return false;
     if (parsed.username || parsed.password) return false;
     if (parsed.hash) return false;
-    if (!ALLOWED_DISCORD_WEBHOOK_HOSTS.has(parsed.hostname.toLowerCase())) return false;
-    if (!DISCORD_WEBHOOK_PATH_RE.test(parsed.pathname)) return false;
+    if (!resolveAllowedDiscordApiBase(parsed.hostname)) return false;
+    if (!DISCORD_WEBHOOK_PATH_CAPTURE_RE.test(parsed.pathname)) return false;
     return hasAllowedDiscordSearchParams(parsed.searchParams);
   } catch {
     return false;
@@ -43,19 +52,52 @@ export function isValidDiscordWebhookUrl(raw: string): boolean {
 
 export function buildDiscordWebhookDispatchUrl(
   raw: string,
-  options?: { wait?: boolean }
+  options?: { wait?: boolean; preserveWait?: boolean }
 ): string {
   const parsed = new URL(raw);
-  parsed.hash = "";
+  if (parsed.protocol !== "https:" || parsed.port || parsed.username || parsed.password) {
+    throw new Error("Invalid Discord webhook URL protocol or authority");
+  }
+  const safeBase = resolveAllowedDiscordApiBase(parsed.hostname);
+  if (!safeBase) {
+    throw new Error("Disallowed Discord webhook host");
+  }
+  const pathMatch = DISCORD_WEBHOOK_PATH_CAPTURE_RE.exec(parsed.pathname);
+  if (!pathMatch) {
+    throw new Error("Invalid Discord webhook path");
+  }
+  const [, rawVersion, rawWebhookId, rawWebhookToken] = pathMatch;
+  const versionPart = rawVersion ? `v${Number.parseInt(rawVersion, 10)}/` : "";
+  const safeWebhookId = encodeURIComponent(rawWebhookId);
+  const safeWebhookToken = encodeURIComponent(rawWebhookToken);
+
+  const query = new URLSearchParams();
   const threadId = parsed.searchParams.get("thread_id");
-  parsed.search = "";
   if (threadId && /^\d+$/.test(threadId)) {
-    parsed.searchParams.set("thread_id", threadId);
+    query.set("thread_id", threadId);
   }
   if (options?.wait) {
-    parsed.searchParams.set("wait", "true");
+    query.set("wait", "true");
+  } else if (options?.preserveWait) {
+    const waitParam = parsed.searchParams.get("wait");
+    if (waitParam === "true" || waitParam === "false") {
+      query.set("wait", waitParam);
+    }
   }
-  return parsed.toString();
+  const qs = query.toString();
+  const pathSuffix = `${versionPart}webhooks/${safeWebhookId}/${safeWebhookToken}${qs ? `?${qs}` : ""}`;
+  switch (parsed.hostname.toLowerCase()) {
+    case "discord.com":
+      return `https://discord.com/api/${pathSuffix}`;
+    case "discordapp.com":
+      return `https://discordapp.com/api/${pathSuffix}`;
+    case "ptb.discord.com":
+      return `https://ptb.discord.com/api/${pathSuffix}`;
+    case "canary.discord.com":
+      return `https://canary.discord.com/api/${pathSuffix}`;
+    default:
+      throw new Error("Disallowed Discord webhook host");
+  }
 }
 
 export function sanitizeDiscordWebhookUrl(raw: unknown): { url?: string; invalid: boolean } {
@@ -64,7 +106,10 @@ export function sanitizeDiscordWebhookUrl(raw: unknown): { url?: string; invalid
   const trimmed = raw.trim();
   if (!trimmed) return { url: undefined, invalid: false };
   if (!isValidDiscordWebhookUrl(trimmed)) return { url: undefined, invalid: true };
-  return { url: trimmed, invalid: false };
+  return {
+    url: buildDiscordWebhookDispatchUrl(trimmed, { preserveWait: true }),
+    invalid: false,
+  };
 }
 
 export const MAX_DISCORD_DEDUP_ENTRIES = 1024;
