@@ -2920,11 +2920,13 @@ test("HYP-103: ExecutionAdapter compliance, dynamic env rotation, non-FILLED sli
       "tradier_submitted";
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
+      const parsedUrl = new URL(String(input));
+      const host = parsedUrl.hostname.toLowerCase();
+      const pathname = parsedUrl.pathname;
       const auth = (init?.headers as Record<string, string> | undefined)?.Authorization ?? "";
       seenAuthHeaders.push(auth);
 
-      if (url.includes("api.tradier.com") && init?.method === "POST") {
+      if (host === "api.tradier.com" && init?.method === "POST") {
         if (mockMode === "tradier_submitted") {
           return new Response(
             JSON.stringify({ order: { id: 9001, status: "submitted" } }),
@@ -2945,7 +2947,7 @@ test("HYP-103: ExecutionAdapter compliance, dynamic env rotation, non-FILLED sli
         );
       }
 
-      if (url.includes("api.tradier.com") && url.includes("/orders/")) {
+      if (host === "api.tradier.com" && pathname.includes("/orders/")) {
         return new Response(
           JSON.stringify({
             order: { id: 9001, status: "filled", exec_quantity: 1, avg_fill_price: 0.62 },
@@ -2954,7 +2956,7 @@ test("HYP-103: ExecutionAdapter compliance, dynamic env rotation, non-FILLED sli
         );
       }
 
-      if (url.includes("api.tradier.com") && url.includes("/positions")) {
+      if (host === "api.tradier.com" && pathname.includes("/positions")) {
         return new Response(
           JSON.stringify({
             positions: { position: { symbol: "SPY261201C00740000", quantity: 1 } },
@@ -2963,7 +2965,7 @@ test("HYP-103: ExecutionAdapter compliance, dynamic env rotation, non-FILLED sli
         );
       }
 
-      if (url.includes("api.robinhood.com") && init?.method === "POST") {
+      if (host === "api.robinhood.com" && init?.method === "POST") {
         if (mockMode === "rh_submitted") {
           return new Response(
             JSON.stringify({ id: "rh-ord-1", state: "confirmed", price: "0.64" }),
@@ -2981,7 +2983,7 @@ test("HYP-103: ExecutionAdapter compliance, dynamic env rotation, non-FILLED sli
         );
       }
 
-      if (url.includes("api.robinhood.com") && url.includes("/options/orders/")) {
+      if (host === "api.robinhood.com" && pathname.includes("/options/orders/")) {
         return new Response(
           JSON.stringify({
             id: "rh-ord-1",
@@ -2993,7 +2995,7 @@ test("HYP-103: ExecutionAdapter compliance, dynamic env rotation, non-FILLED sli
         );
       }
 
-      if (url.includes("api.robinhood.com") && url.includes("/options/positions/")) {
+      if (host === "api.robinhood.com" && pathname.includes("/options/positions/")) {
         return new Response(
           JSON.stringify({
             results: [{ option_symbol: "SPY261201C00740000", quantity: "2.0000" }],

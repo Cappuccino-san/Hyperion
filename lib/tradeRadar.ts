@@ -4,7 +4,10 @@ import {
   getCachedSpotPrice,
 } from "./tradeSignalEngine";
 import { computeOptionsAnalytics } from "./optionsExposure";
-import { isValidDiscordWebhookUrl } from "./discordWebhook";
+import {
+  buildDiscordWebhookDispatchUrl,
+  isValidDiscordWebhookUrl,
+} from "./discordWebhook";
 
 export interface PreTradeSetupIdea {
   ticker: string;
@@ -528,7 +531,8 @@ export async function sendPreTradeRadarDiscordCard(
       embeds: [embedObj],
     };
 
-    const res = await fetch(webhookUrl, {
+    const dispatchUrl = buildDiscordWebhookDispatchUrl(webhookUrl, { preserveWait: true });
+    const res = await fetch(dispatchUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),

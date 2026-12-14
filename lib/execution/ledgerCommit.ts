@@ -114,6 +114,15 @@ export function purgeZombieToClosed(
   fallbackSpot?: number,
   nowDate = new Date()
 ): OptionTradePosition | null {
+  if (
+    !ticker ||
+    ticker === "__proto__" ||
+    ticker === "constructor" ||
+    ticker === "prototype" ||
+    !Object.prototype.hasOwnProperty.call(store.activePositions, ticker)
+  ) {
+    return null;
+  }
   const pos = store.activePositions[ticker];
   if (!pos) return null;
 

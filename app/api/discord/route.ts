@@ -4,6 +4,7 @@ import {
   DISCORD_DEDUP_TTL_MS,
   DiscordAlertDedupCache,
   MAX_DISCORD_DEDUP_ENTRIES,
+  buildDiscordWebhookDispatchUrl,
   isValidDiscordWebhookUrl,
 } from "@/lib/discordWebhook";
 import { isDiscordTickerAllowed } from "@/lib/execution/discordGateway";
@@ -474,9 +475,10 @@ export async function POST(req: NextRequest) {
     }
 
     // Post to Discord with HTTP 429 Retry-After backoff (max 2 retries)
+    const dispatchUrl = buildDiscordWebhookDispatchUrl(webhookUrl, { preserveWait: true });
     let discordRes: Response | null = null;
     for (let attempt = 0; attempt < 3; attempt++) {
-      discordRes = await fetch(webhookUrl, {
+      discordRes = await fetch(dispatchUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",

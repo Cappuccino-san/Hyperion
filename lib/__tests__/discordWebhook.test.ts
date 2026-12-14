@@ -64,6 +64,21 @@ test("buildDiscordWebhookDispatchUrl strips unexpected params/fragments and sets
     ),
     "https://discord.com/api/webhooks/123456789012345678/abc123?wait=true"
   );
+  assert.equal(
+    buildDiscordWebhookDispatchUrl(
+      "https://ptb.discord.com/api/v10/webhooks/123456789012345678/abc_123-XYZ?wait=false",
+      { preserveWait: true }
+    ),
+    "https://ptb.discord.com/api/v10/webhooks/123456789012345678/abc_123-XYZ?wait=false"
+  );
+  assert.throws(
+    () => buildDiscordWebhookDispatchUrl("https://evil.example.com/api/webhooks/123/abc"),
+    /Disallowed Discord webhook host/
+  );
+  assert.throws(
+    () => buildDiscordWebhookDispatchUrl("http://discord.com/api/webhooks/123/abc"),
+    /Invalid Discord webhook URL/
+  );
 });
 
 test("sanitizeDiscordWebhookUrl handles empty, valid, and invalid inputs", () => {

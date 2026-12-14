@@ -370,7 +370,9 @@ async function backfillIntradaySessionSignals(
       const barDate = new Date(bar.ts * 1000);
 
       const latestStore = loadTradeStore();
-      const openPos = latestStore.activePositions[normalizedTicker] ?? latestStore.activePositions[positionKey];
+      const openPos =
+        getOwnActivePosition(latestStore.activePositions, normalizedTicker) ??
+        getOwnActivePosition(latestStore.activePositions, positionKey);
       const posScale = isSpxw && openPos?.ticker === "SPY" ? 10 : 1;
       const barLowPos = bar.low / posScale;
       const barHighPos = bar.high / posScale;
@@ -596,13 +598,38 @@ async function backfillIntradaySessionSignals(
  * - Enforces RTH entry windows, early-close bounds, MOC cutoff, single-slot lock,
  *   and fail-closed Discord dispatch firewall.
  */
+function isSafeRecordKey(key: string): boolean {
+  return key.length > 0 && key !== "__proto__" && key !== "constructor" && key !== "prototype";
+}
+
+function getOwnActivePosition(
+  positions: Record<string, OptionTradePosition> | undefined,
+  key: string
+): OptionTradePosition | undefined {
+  if (!positions || !isSafeRecordKey(key) || !Object.prototype.hasOwnProperty.call(positions, key)) {
+    return undefined;
+  }
+  return positions[key];
+}
+
+function hasOwnFlag(
+  record: Record<string, boolean> | undefined,
+  key: string
+): boolean {
+  return Boolean(record && isSafeRecordKey(key) && Object.prototype.hasOwnProperty.call(record, key) && record[key]);
+}
+
 export async function evaluateTradeSignals(
   params: TradeEvaluationParams
 ): Promise<TradeEvaluationResult> {
   const sym = params.ticker.trim().toUpperCase().replace(/^\$/, "");
   const normalizedTicker = sym === "SPX" ? "SPXW" : sym;
 
-  if (!isSupportedTradeTicker(normalizedTicker) && !isSupportedTradeTicker(sym)) {
+  if (
+    !isSafeRecordKey(normalizedTicker) ||
+    !isSafeRecordKey(sym) ||
+    (!isSupportedTradeTicker(normalizedTicker) && !isSupportedTradeTicker(sym))
+  ) {
     return {
       ticker: sym,
       activePosition: null,
@@ -621,7 +648,10 @@ export async function evaluateTradeSignals(
   if (params.signal?.aborted) {
     return {
       ticker: normalizedTicker,
-      activePosition: store.activePositions[normalizedTicker] ?? store.activePositions[positionKey] ?? null,
+      activePosition:
+        getOwnActivePosition(store.activePositions, normalizedTicker) ??
+        getOwnActivePosition(store.activePositions, positionKey) ??
+        null,
       emittedAlerts: [],
       allAlerts: store.alerts,
     };
@@ -629,11 +659,14 @@ export async function evaluateTradeSignals(
 
   const preFetchBounds = getSessionBoundsEt(preFetchSessionDate);
   const preFetchEt = getNowEtTime(preFetchDate);
-  const hasStoredPos = Boolean(store.activePositions[normalizedTicker] || store.activePositions[positionKey]);
+  const hasStoredPos = Boolean(
+    getOwnActivePosition(store.activePositions, normalizedTicker) ||
+      getOwnActivePosition(store.activePositions, positionKey)
+  );
   const needsSameDayBackfill =
     !params.nowEt &&
     preFetchBounds.isTradingDay &&
-    !store.backfilledTickers?.[normalizedTicker] &&
+    !hasOwnFlag(store.backfilledTickers, normalizedTicker) &&
     !store.alerts.some((a) => a.ticker === normalizedTicker || a.ticker === positionKey) &&
     !store.closedPositions.some((p) => p.ticker === normalizedTicker || p.ticker === positionKey);
   if (preFetchEt.totalMinutes >= preFetchBounds.rthCloseMins && !hasStoredPos && !needsSameDayBackfill) {
@@ -763,9 +796,12 @@ export async function evaluateTradeSignals(
   const hasTickerHistoryToday =
     store.alerts.some((a) => a.ticker === normalizedTicker || a.ticker === positionKey) ||
     store.closedPositions.some((p) => p.ticker === normalizedTicker || p.ticker === positionKey) ||
-    Boolean(store.activePositions[normalizedTicker] || store.activePositions[positionKey]);
+    Boolean(
+      getOwnActivePosition(store.activePositions, normalizedTicker) ||
+        getOwnActivePosition(store.activePositions, positionKey)
+    );
 
-  if (!params.nowEt && !hasTickerHistoryToday && !store.backfilledTickers?.[normalizedTicker]) {
+  if (!params.nowEt && !hasTickerHistoryToday && !hasOwnFlag(store.backfilledTickers, normalizedTicker)) {
     const completedBackfill = await backfillIntradaySessionSignals(normalizedTicker, params, store, spotPrice);
     if (params.signal?.aborted) {
       return { ticker: normalizedTicker, activePosition: null, emittedAlerts: [], allAlerts: loadSessionStore().alerts };
@@ -795,7 +831,9 @@ export async function evaluateTradeSignals(
   }
 
   let activePos: OptionTradePosition | null =
-    store.activePositions[normalizedTicker] ?? store.activePositions[positionKey] ?? null;
+    getOwnActivePosition(store.activePositions, normalizedTicker) ??
+    getOwnActivePosition(store.activePositions, positionKey) ??
+    null;
   const closedForTickerEarly = store.closedPositions.filter(
     (p) => p.ticker === positionKey || p.ticker === normalizedTicker
   );
@@ -892,8 +930,8 @@ export async function evaluateTradeSignals(
       return {
         ticker: normalizedTicker,
         activePosition:
-          latestAbortStore.activePositions[normalizedTicker] ??
-          latestAbortStore.activePositions[positionKey] ??
+          getOwnActivePosition(latestAbortStore.activePositions, normalizedTicker) ??
+          getOwnActivePosition(latestAbortStore.activePositions, positionKey) ??
           activePos,
         emittedAlerts,
         allAlerts: latestAbortStore.alerts,
@@ -902,7 +940,10 @@ export async function evaluateTradeSignals(
     if (spyChain.length > 0) params.contracts = spyChain;
     store = loadSessionStore();
     store.prevSpotPrices[normalizedTicker] = spotPrice;
-    activePos = store.activePositions[normalizedTicker] ?? store.activePositions[positionKey] ?? null;
+    activePos =
+      getOwnActivePosition(store.activePositions, normalizedTicker) ??
+      getOwnActivePosition(store.activePositions, positionKey) ??
+      null;
   }
 
   const hadActivePositionAtStart = Boolean(activePos);
@@ -999,8 +1040,8 @@ export async function evaluateTradeSignals(
   const hasActiveTrade = Boolean(
     activePos ||
       hadActivePositionAtStart ||
-      store.activePositions[positionTickerForCheck] ||
-      store.activePositions[normalizedTicker] ||
+      getOwnActivePosition(store.activePositions, positionTickerForCheck) ||
+      getOwnActivePosition(store.activePositions, normalizedTicker) ||
       hasGlobalPortfolioSlotOrBudgetConflict(store, nowTs)
   );
 
@@ -1111,8 +1152,8 @@ export async function evaluateTradeSignals(
           return {
             ticker: normalizedTicker,
             activePosition:
-              freshAbortStore.activePositions[normalizedTicker] ??
-              freshAbortStore.activePositions[positionKey] ??
+              getOwnActivePosition(freshAbortStore.activePositions, normalizedTicker) ??
+              getOwnActivePosition(freshAbortStore.activePositions, positionKey) ??
               null,
             emittedAlerts,
             allAlerts: freshAbortStore.alerts,
@@ -1168,8 +1209,8 @@ export async function evaluateTradeSignals(
           return {
             ticker: normalizedTicker,
             activePosition:
-              freshAbortStore.activePositions[normalizedTicker] ??
-              freshAbortStore.activePositions[positionKey] ??
+              getOwnActivePosition(freshAbortStore.activePositions, normalizedTicker) ??
+              getOwnActivePosition(freshAbortStore.activePositions, positionKey) ??
               null,
             emittedAlerts,
             allAlerts: freshAbortStore.alerts,
@@ -1189,8 +1230,8 @@ export async function evaluateTradeSignals(
             return {
               ticker: normalizedTicker,
               activePosition:
-                freshAbortStore.activePositions[normalizedTicker] ??
-                freshAbortStore.activePositions[positionKey] ??
+                getOwnActivePosition(freshAbortStore.activePositions, normalizedTicker) ??
+                getOwnActivePosition(freshAbortStore.activePositions, positionKey) ??
                 null,
               emittedAlerts,
               allAlerts: freshAbortStore.alerts,
@@ -1484,7 +1525,7 @@ export async function evaluateAllActivePositions(params?: {
 
   for (const ticker of activeKeys) {
     if (params?.signal?.aborted) break;
-    const pos = loadTradeStore().activePositions[ticker];
+    const pos = getOwnActivePosition(loadTradeStore().activePositions, ticker);
     if (!pos || (pos.status !== "OPEN" && pos.status !== "PARTIAL_TP1")) continue;
 
     const latestGuardStore = loadTradeStore();
