@@ -2,9 +2,6 @@
 const nextConfig = {
   output: "standalone",
   reactStrictMode: true,
-  experimental: {
-    instrumentationHook: true,
-  },
   async redirects() {
     return [
       {
