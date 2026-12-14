@@ -39,3 +39,11 @@ argon.bat
 
 # generated audit reports
 AUDIT_RECOMMENDATIONS.md
+
+# IDE & OS noise
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+Thumbs.db

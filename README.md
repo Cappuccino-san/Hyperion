@@ -1,11 +1,13 @@
 # Hyperion: Quant Options, Spectral PDE Flow-VWAP & Gamma Intelligence Terminal
 
-[![Hyperion CI](https://github.com/Cappuccino-san/Hyperion/actions/workflows/ci.yml/badge.svg)](https://github.com/Cappuccino-san/Hyperion/actions/workflows/ci.yml)
+[![CI](https://github.com/Cappuccino-san/Hyperion/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Cappuccino-san/Hyperion/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Cappuccino-san/Hyperion?color=blue)](https://github.com/Cappuccino-san/Hyperion/releases)
 [![Node.js 20+](https://img.shields.io/badge/node-20+-339933.svg?logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![TypeScript 5.6](https://img.shields.io/badge/typescript-5.6-3178C6.svg?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Next.js 14](https://img.shields.io/badge/next.js-14.2-000000.svg?logo=nextdotjs&logoColor=white)](https://nextjs.org/)
 [![React 18](https://img.shields.io/badge/react-18.3-61DAFB.svg?logo=react&logoColor=black)](https://react.dev/)
 [![Three.js](https://img.shields.io/badge/three.js-0.186-000000.svg?logo=threedotjs&logoColor=white)](https://threejs.org/)
+[![ESLint](https://img.shields.io/badge/ESLint-zero_warnings-4B32C3.svg?logo=eslint&logoColor=white)](.eslintrc.json)
 [![Docker](https://img.shields.io/badge/docker-ready-2496ED.svg?logo=docker&logoColor=white)](Dockerfile)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Execution Mode: PAPER_SHADOW](https://img.shields.io/badge/Execution_Mode-PAPER__SHADOW-2E8B57.svg)](#jane-street-pde--rth-session-invariants-mandatory)
@@ -169,8 +171,11 @@ Hyperion enforces the following hard safety and quantitative invariants across s
 ```text
 ├── .github/
 │   ├── ISSUE_TEMPLATE/              # Structured bug report & feature request templates
-│   ├── workflows/ci.yml             # GitHub Actions CI: Gitleaks secret sweep + tsc, lint, test, build
-│   ├── dependabot.yml               # Weekly npm, github-actions & docker dependency updates
+│   ├── workflows/
+│   │   ├── ci.yml                   # GitHub Actions CI: Gitleaks secret sweep + tsc, lint, test, build
+│   │   ├── codeql.yml               # Weekly + PR CodeQL static security analysis (JS/TS)
+│   │   └── release-package.yml      # Tag-triggered GHCR multi-stage production container release
+│   ├── dependabot.yml               # Grouped weekly npm, github-actions & docker updates
 │   └── pull_request_template.md     # Execution-safety invariant checklist & verification matrix
 ├── .pre-commit-config.yaml          # Local Gitleaks secret blocking & YAML hygiene hooks
 ├── instrumentation.ts               # Server boot hook: Zod env validation, cold-start hydration & live RTH daemon
@@ -365,6 +370,23 @@ npm run build
 pm2 start ecosystem.config.js
 pm2 status
 ```
+
+---
+
+## Latest Release Highlights (v1.0.0)
+
+- **Spectral PDE Flow-Gamma VWAP & Zero Tactical HUD:** Real-time causal Boundary Flux ($\chi$, $J_{\text{net}}$, $\text{Pe}$), 4-stage put-hedge noise filtering, `FOLLOW`/`FADE`/`SIT_OUT` regime switching, and 1:1 X-axis-aligned telemetry on `/gaia`.
+- **Fail-Closed Execution & Institutional Invariants:** Strict `PAPER_SHADOW` default, `>=16`-char `HYPERION_LIVE_ARM_TOKEN` arming gate, RTH `09:35–14:30 ET` entry bounds, `15:55:00 ET` MOC flat cutoff, Expired Contract Firewall, and `<= $100` / 1-contract risk cap verified across **18 parallel unit suites** and **175 execution invariants**.
+- **Portfolio-Grade CI/CD, Security & Container Releases:** Full-history Gitleaks secret scanning, weekly/PR CodeQL analysis, grouped Dependabot updates, non-root multi-stage Docker stack (`uid 1001`), and automated GHCR image publishing (`ghcr.io/cappuccino-san/hyperion`) on `v*.*.*` tags.
+
+---
+
+## Roadmap
+
+- **Dealer-Flow Tape IC Calibration:** Expand 60-second lossless RTH tape coverage across multi-month regimes to refine causal `alphaScorer` feature weights.
+- **Walk-Forward Replay Workbench:** Interactive session scrubber in `/recap` to replay historical 5m bars, Boundary Flux transitions, and counterfactual OCO fills.
+- **Multi-Broker Reconciliation Hardening:** Unified live fill reconciliation and heartbeat telemetry across Tradier and Robinhood adapters under armed execution.
+- **Signed Container Provenance:** Add SLSA/Sigstore build attestations to `ghcr.io/cappuccino-san/hyperion` release artifacts.
 
 ---
 

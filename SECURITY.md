@@ -16,7 +16,7 @@ Only the active `main` branch and current release line receive security updates 
 
 | Version / Branch | Supported          | Severity Classes Accepted |
 | ---------------- | ------------------ | ------------------------- |
-| `main` (`0.1.x`) | :white_check_mark: | Critical, High, Medium    |
+| `main` (`1.0.x`) | :white_check_mark: | Critical, High, Medium    |
 | Older snapshots  | :x:                | None                      |
 
 ---
