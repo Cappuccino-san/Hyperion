@@ -1,6 +1,7 @@
 "use client";
 
 import React from "react";
+import Link from "next/link";
 import { TopNavBar } from "@/components/header/TopNavBar";
 
 export default function GuidePage() {
@@ -275,21 +276,21 @@ export default function GuidePage() {
             <a href="https://whop.com/index-cheat-codes/affiliates" target="_blank" rel="noreferrer" className="hover:text-white transition-colors">
               Index Cheat Codes
             </a>
-            <a href="/" className="hover:text-white transition-colors">
+            <Link href="/" className="hover:text-white transition-colors">
               Heatmap
-            </a>
-            <a href="/quad" className="hover:text-white transition-colors">
+            </Link>
+            <Link href="/quad" className="hover:text-white transition-colors">
               Quad
-            </a>
-            <a href="/gaia" className="hover:text-white transition-colors">
+            </Link>
+            <Link href="/gaia" className="hover:text-white transition-colors">
               Gaia
-            </a>
-            <a href="/scanner" className="hover:text-white transition-colors">
+            </Link>
+            <Link href="/scanner" className="hover:text-white transition-colors">
               Scanner
-            </a>
-            <a href="/recap" className="hover:text-white transition-colors">
+            </Link>
+            <Link href="/recap" className="hover:text-white transition-colors">
               Recap
-            </a>
+            </Link>
           </div>
           <div className="text-center sm:text-right text-slate-500">
             For educational and informational purposes only. Not financial advice.

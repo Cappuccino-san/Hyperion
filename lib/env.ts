@@ -71,7 +71,7 @@ const daemonIntervalMsSchema = z.preprocess(
     return normalized;
   },
   z
-    .number({ invalid_type_error: "Must be a positive integer in milliseconds (>= 1000)" })
+    .number({ error: "Must be a positive integer in milliseconds (>= 1000)" })
     .int("Must be an integer in milliseconds")
     .min(1000, "Must be at least 1000 ms")
     .optional()
@@ -170,7 +170,7 @@ export const hyperionEnvSchema = z
     if (data.HYPERION_EXECUTION_MODE === "LIVE") {
       if (!data.HYPERION_LIVE_ARM_TOKEN || data.HYPERION_LIVE_ARM_TOKEN.length < 16) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: "custom",
           path: ["HYPERION_LIVE_ARM_TOKEN"],
           message:
             "HYPERION_EXECUTION_MODE=LIVE requires HYPERION_LIVE_ARM_TOKEN with at least 16 characters.",
@@ -185,7 +185,7 @@ export const hyperionEnvSchema = z
       );
       if (!hasTradierBroker && !hasRobinhoodBroker) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: "custom",
           path: ["HYPERION_EXECUTION_MODE"],
           message:
             "HYPERION_EXECUTION_MODE=LIVE requires either Tradier (TRADIER_ACCESS_TOKEN/TRADIER_API_KEY + TRADIER_ACCOUNT_ID) or Robinhood (ROBINHOOD_BEARER_TOKEN/ROBINHOOD_AUTH_TOKEN) credentials.",
@@ -198,7 +198,7 @@ export const hyperionEnvSchema = z
     const hasUpstashToken = Boolean(data.UPSTASH_REDIS_REST_TOKEN);
     if (hasUpstashUrl !== hasUpstashToken) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: [hasUpstashUrl ? "UPSTASH_REDIS_REST_TOKEN" : "UPSTASH_REDIS_REST_URL"],
         message: "UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN must be configured together.",
       });
@@ -209,7 +209,7 @@ export const hyperionEnvSchema = z
     const hasAlpacaSecret = Boolean(data.ALPACA_API_SECRET || data.APCA_API_SECRET_KEY);
     if (hasAlpacaKey !== hasAlpacaSecret) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: [hasAlpacaKey ? "ALPACA_API_SECRET" : "ALPACA_API_KEY"],
         message:
           "Alpaca credentials require both an API key (ALPACA_API_KEY/APCA_API_KEY_ID) and secret (ALPACA_API_SECRET/APCA_API_SECRET_KEY).",
@@ -219,7 +219,7 @@ export const hyperionEnvSchema = z
     // 4. Tradier Account Pairing
     if (data.TRADIER_ACCOUNT_ID && !(data.TRADIER_ACCESS_TOKEN || data.TRADIER_API_KEY)) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["TRADIER_ACCESS_TOKEN"],
         message:
           "TRADIER_ACCOUNT_ID requires TRADIER_ACCESS_TOKEN or TRADIER_API_KEY to authenticate broker requests.",
@@ -239,7 +239,7 @@ export function formatEnvValidationErrors(error: z.ZodError): string {
 
 export function safeValidateEnv(
   rawEnv: Record<string, string | undefined> = process.env
-): z.SafeParseReturnType<Record<string, unknown>, HyperionEnv> {
+): ReturnType<typeof hyperionEnvSchema.safeParse> {
   return hyperionEnvSchema.safeParse(rawEnv);
 }
 
