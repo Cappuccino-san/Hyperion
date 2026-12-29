@@ -6,9 +6,12 @@ import * as ToggleGroup from "@radix-ui/react-toggle-group";
 import {
   ColumnDef,
   flexRender,
-  getCoreRowModel,
-  useReactTable,
+  tableFeatures,
+  useTable,
 } from "@tanstack/react-table";
+
+const heatmapTableFeatures = tableFeatures({});
+type HeatmapTableFeatures = typeof heatmapTableFeatures;
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   ExposureMetric,
@@ -542,8 +545,8 @@ export function HeatmapTable() {
     return vals.length > 0 ? Math.max(0.001, ...vals) : 1;
   }, [maxColumnValues]);
 
-  const columns = useMemo<ColumnDef<StrikeRowData>[]>(() => {
-    const strikeCol: ColumnDef<StrikeRowData> = {
+  const columns = useMemo<ColumnDef<HeatmapTableFeatures, StrikeRowData>[]>(() => {
+    const strikeCol: ColumnDef<HeatmapTableFeatures, StrikeRowData> = {
       id: "strike",
       header: () => (
         <div className="flex items-center justify-center px-2 py-2 text-[10px] font-mono font-bold uppercase tracking-wider text-slate-300">
@@ -627,7 +630,7 @@ export function HeatmapTable() {
       },
     };
 
-    const expCols: ColumnDef<StrikeRowData>[] = activeColumns.map(
+    const expCols: ColumnDef<HeatmapTableFeatures, StrikeRowData>[] = activeColumns.map(
       (expCol) => {
         return {
           id: expCol.id,
@@ -782,10 +785,10 @@ export function HeatmapTable() {
     pinnedCellKey,
   ]);
 
-  const table = useReactTable({
+  const table = useTable({
+    features: heatmapTableFeatures,
     data: rowsData,
     columns,
-    getCoreRowModel: getCoreRowModel(),
   });
 
   const tableRows = table.getRowModel().rows;
@@ -1330,7 +1333,7 @@ export function HeatmapTable() {
                   }}
                   className="grid border-b border-[#141926]"
                 >
-                  {row.getVisibleCells().map((cell, cellIdx) => {
+                  {row.getAllCells().map((cell, cellIdx) => {
                     const isStrikeCol = cellIdx === 0;
                     return (
                       <div
