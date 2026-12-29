@@ -42,7 +42,7 @@ test("Zero flow prints default gracefully to spot without NaN or divide-by-zero"
   assert.strictEqual(snap2.flowVwap, 585.0, "Zero-weight tick VWAP should track spot");
   assert.strictEqual(snap2.totalWeight, 0);
   assert.ok(!Number.isNaN(snap2.sigma));
-  assert.strictEqual(snap2.sigma, Math.sqrt(0.10), "Sigma should clamp to min sqrt(0.10)");
+  assert.ok(Math.abs(snap2.sigma - 585.0 * 0.00054) < 1e-6, "Sigma should clamp to spot-scaled 0.054% floor");
 });
 
 // -------------------------------------------------------------

@@ -281,20 +281,21 @@ export async function getPreTradeRadarData(options?: {
         primaryNetGexB = analytics.netMetrics?.netGex ?? 0;
       }
 
+      // Display-only radar levels (never imported by lib/execution/*); zero fabricated ±0.8% wall proxies.
       const zeroDteLevels = analytics.gammaLevelsByFilter?.["0DTE"] ?? analytics.gammaLevelsByFilter?.["THIS_WEEK"];
       const callWall =
         zeroDteLevels?.callWall && zeroDteLevels.callWall > 0
           ? zeroDteLevels.callWall
           : analytics.gammaLevels.callWall > 0 && Math.abs(analytics.gammaLevels.callWall - spot) / spot < 0.025
             ? analytics.gammaLevels.callWall
-            : Math.round(spot * 1.008);
+            : 0;
 
       const putWall =
         zeroDteLevels?.putWall && zeroDteLevels.putWall > 0
           ? zeroDteLevels.putWall
           : analytics.gammaLevels.putWall > 0 && Math.abs(spot - analytics.gammaLevels.putWall) / spot < 0.025
             ? analytics.gammaLevels.putWall
-            : Math.round(spot * 0.992);
+            : 0;
 
       const zeroGamma =
         zeroDteLevels?.zeroGamma && zeroDteLevels.zeroGamma > 0

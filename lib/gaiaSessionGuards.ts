@@ -9,7 +9,7 @@
 // Minutes from midnight ET
 export const RTH_OPEN_MINS = 570; // 09:30 ET
 export const ENTRY_START_MINS = 575; // 09:35 ET (first 5m candle closed)
-export const ENTRY_CUTOFF_MINS = 870; // 14:30 ET (no late-day chasing)
+export const ENTRY_CUTOFF_MINS = 605; // 10:05 ET (opening-drive BTO cutoff; strictly < 10:05 ET -> 09:35-10:04 ET)
 export const EOD_FORCE_FLAT_MINS = 955; // 15:55 ET (hard MOC flat)
 export const RTH_CLOSE_MINS = 960; // 16:00 ET (after-hours firewall)
 
@@ -83,6 +83,10 @@ interface NyseYearCalendar {
 
 const nyseCalendarCache = new Map<number, NyseYearCalendar>();
 
+const SPECIAL_NYSE_CLOSURES_BY_YEAR: Readonly<Record<number, readonly string[]>> = {
+  2025: ["2025-01-09"], // National Day of Mourning for President Jimmy Carter
+};
+
 /**
  * Multi-year algorithmic NYSE equity-options holiday & 13:00 ET early-close calendar (works for 2025-2035+).
  */
@@ -112,6 +116,13 @@ export function getNyseCalendarForYear(year: number): NyseYearCalendar {
   add(thanksgivingIso);
   add(observedFixedHolidayIso(year, 12, 25)); // Christmas Day
 
+  const specialClosures = SPECIAL_NYSE_CLOSURES_BY_YEAR[year];
+  if (specialClosures) {
+    for (const iso of specialClosures) {
+      holidays.add(iso);
+    }
+  }
+
   // 13:00 ET (780m) early closes
   const earlyCloses: Record<string, number> = {};
   const maybeAddEarlyClose = (iso: string) => {
@@ -135,14 +146,96 @@ export function getNyseCalendarForYear(year: number): NyseYearCalendar {
   return cal;
 }
 
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
 export function isNyseHoliday(dateIso: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return false;
+  if (!ISO_DATE_RE.test(dateIso)) return false;
   const year = Number(dateIso.slice(0, 4));
   return getNyseCalendarForYear(year).holidays.has(dateIso);
 }
 
+export function isNyseTradingDay(dateIso: string): boolean {
+  if (typeof dateIso !== "string" || !ISO_DATE_RE.test(dateIso)) return false;
+  const [y, m, d] = dateIso.split("-").map(Number);
+  const dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+  if (dow === 0 || dow === 6) return false;
+  return !isNyseHoliday(dateIso);
+}
+
+/**
+ * Counts exact NYSE trading days strictly after `startIso` up to and including `endIso`
+ * using the multi-year NYSE holiday calendar (2025/2026/2027+).
+ * - `endIso === startIso` -> `0` (same-day 0DTE)
+ * - `endIso > startIso` -> positive count of NYSE trading days in `(startIso, endIso]`
+ *   (e.g., Friday -> Monday = 1; Thursday before Good Friday -> Monday = 1)
+ * - `endIso < startIso` or invalid ISO date -> strictly negative (`<= -1`)
+ */
+export function countNyseTradingDaysBetween(startIso: string, endIso: string): number {
+  if (
+    typeof startIso !== "string" ||
+    typeof endIso !== "string" ||
+    !ISO_DATE_RE.test(startIso) ||
+    !ISO_DATE_RE.test(endIso)
+  ) {
+    return -1;
+  }
+  if (endIso === startIso) return 0;
+
+  const isReverse = endIso < startIso;
+  const fromIso = isReverse ? endIso : startIso;
+  const toIso = isReverse ? startIso : endIso;
+
+  const [fy, fm, fd] = fromIso.split("-").map(Number);
+  const [ty, tm, td] = toIso.split("-").map(Number);
+  const fromMs = Date.UTC(fy, fm - 1, fd, 12, 0, 0);
+  const toMs = Date.UTC(ty, tm - 1, td, 12, 0, 0);
+  const diffCalendarDays = Math.round((toMs - fromMs) / 86_400_000);
+  if (diffCalendarDays <= 0) return isReverse ? -1 : 0;
+
+  if (diffCalendarDays > 1500) {
+    const approx = Math.max(1, Math.round((diffCalendarDays * 252) / 365));
+    return isReverse ? -approx : approx;
+  }
+
+  const cursor = new Date(fromMs);
+  let tradingDays = 0;
+  for (let i = 0; i < diffCalendarDays; i++) {
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+    const curIso = cursor.toISOString().slice(0, 10);
+    if (isNyseTradingDay(curIso)) {
+      tradingDays++;
+    }
+    if (curIso >= toIso) break;
+  }
+  if (isReverse) {
+    return -Math.max(1, tradingDays);
+  }
+  return tradingDays;
+}
+
+/**
+ * Strict 1-2 trading-day DTE validator for small-account single-leg routing:
+ * - Rejects expired (`expIso < todayEt`) and same-day 0DTE (`expIso === todayEt`)
+ * - Rejects non-trading expiration dates (weekends / NYSE holidays)
+ * - Admits ONLY `1 <= countNyseTradingDaysBetween(todayEt, expIso) <= 2`
+ */
+export function isValid1To2TradingDayExpiration(todayEt: string, expIso: string): boolean {
+  if (
+    typeof todayEt !== "string" ||
+    typeof expIso !== "string" ||
+    !ISO_DATE_RE.test(todayEt) ||
+    !ISO_DATE_RE.test(expIso)
+  ) {
+    return false;
+  }
+  if (expIso <= todayEt) return false;
+  if (!isNyseTradingDay(expIso)) return false;
+  const tradingDte = countNyseTradingDaysBetween(todayEt, expIso);
+  return tradingDte >= 1 && tradingDte <= 2;
+}
+
 export function getNyseEarlyCloseMins(dateIso: string): number | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return null;
+  if (!ISO_DATE_RE.test(dateIso)) return null;
   const year = Number(dateIso.slice(0, 4));
   const mins = getNyseCalendarForYear(year).earlyCloses[dateIso];
   return typeof mins === "number" ? mins : null;
@@ -262,7 +355,7 @@ export function getSessionBoundsEt(etDate?: string): SessionBoundsEt {
       isEarlyClose: true,
       rthOpenMins: RTH_OPEN_MINS,
       entryStartMins: ENTRY_START_MINS,
-      entryCutoffMins: Math.min(ENTRY_CUTOFF_MINS, earlyCloseMins - 90), // 11:30 ET (690)
+      entryCutoffMins: Math.min(ENTRY_CUTOFF_MINS, earlyCloseMins - 90), // 10:05 ET (605)
       eodFlatMins: earlyCloseMins - 5, // 12:55 ET (775)
       rthCloseMins: earlyCloseMins, // 13:00 ET (780)
     };
@@ -328,7 +421,7 @@ export function isWithinRth(etMins: number, etDate?: string): boolean {
 
 export function isWithinEntryWindow(etMins: number, etDate?: string): boolean {
   const bounds = getSessionBoundsEt(etDate);
-  return etMins >= bounds.entryStartMins && etMins <= bounds.entryCutoffMins;
+  return etMins >= bounds.entryStartMins && etMins < bounds.entryCutoffMins;
 }
 
 export function isAtOrPastEodFlat(etMins: number, etDate?: string): boolean {

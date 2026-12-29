@@ -448,22 +448,26 @@ export class GaiaSignalFsm {
           return { nextState: "STAND_ASIDE" };
         }
       }
+      // 8A: Close counter-trend CALL firewall bypass & purge anti-predictive impulseChi/impulsePeclet/6-bar deltas.
+      // Same-direction continuation only for Leg 2 (zero opposite-direction flips).
+      const callTrendAligned =
+        (bar.sma34 === undefined || bar.close >= bar.sma34) &&
+        (bar.flowVwap === undefined || bar.close >= bar.flowVwap) &&
+        (zg === undefined || bar.close >= zg);
+      const putTrendAligned =
+        (bar.sma34 === undefined || bar.close <= bar.sma34) &&
+        (bar.flowVwap === undefined || bar.close <= bar.flowVwap) &&
+        (zg === undefined || bar.close <= zg);
       const allowShort =
-        (isLeg2
-          ? impulseChi <= 0.40 &&
-            (bar.netFlux < 0 || deltaNetFlux6Bar < 0) &&
-            (bar.impulsePeclet === undefined || bar.impulsePeclet < 0)
-          : strictBearFlux) &&
+        strictBearFlux &&
+        putTrendAligned &&
         !midRangePutBlockedAfterBounce &&
-        (this.closedTradesToday === 0 || this.lastClosedDirection === "LONG");
-      const allowLong =
-        (isLeg2
-          ? impulseChi >= 0.60 &&
-            (bar.netFlux > 0 || deltaNetFlux6Bar > 0) &&
-            (bar.impulsePeclet === undefined || bar.impulsePeclet > 0)
-          : strictBullFlux) &&
-        !callBlockedByWallStrict &&
         (this.closedTradesToday === 0 || this.lastClosedDirection === "SHORT");
+      const allowLong =
+        strictBullFlux &&
+        callTrendAligned &&
+        !callBlockedByWallStrict &&
+        (this.closedTradesToday === 0 || this.lastClosedDirection === "LONG");
 
       // =========================================================================
       // LEG 2 HIGH-CONVICTION OPPOSITE-DIRECTION STRUCTURAL ROTATION (10:30-14:30 ET)

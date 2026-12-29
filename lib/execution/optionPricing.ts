@@ -10,7 +10,11 @@ import {
   computeCanonicalPdeSeries,
   StructuralFlowNodes,
 } from "@/lib/flowGammaVwap";
-import { getTodayEt, getSessionBoundsEt } from "@/lib/gaiaSessionGuards";
+import {
+  countNyseTradingDaysBetween,
+  getSessionBoundsEt,
+  getTodayEt,
+} from "@/lib/gaiaSessionGuards";
 import { fetchLiveTickQuote } from "@/lib/liveTick";
 import { fetchCboeDelayedChain, normalizeCboeChainContracts } from "@/lib/cboeClient";
 import { isMarketOpen } from "@/lib/marketDataService";
@@ -27,8 +31,41 @@ import {
 
 export { getTodayEt };
 
-export const MIN_SOLVED_OPTION_IV = 0.05;
+const MIN_SOLVED_OPTION_IV = 0.05;
 export const MIN_REALISTIC_OPTION_IV = 0.065;
+export const DELAYED_CBOE_OFFSET_MS = 15 * 60_000;
+export const TRADING_MINUTES_PER_DAY = 390;
+export const TRADING_MINUTES_PER_YEAR = 252 * TRADING_MINUTES_PER_DAY;
+
+/**
+ * Unified intraday Black-Scholes theta in dollars per RTH trading minute (negative).
+ * Eliminates annual/252 vs 1-day finite-difference mismatch on 0DTE contracts.
+ */
+export function computeIntradayThetaPerMinute(
+  spot: number,
+  strike: number,
+  tYears: number,
+  iv: number,
+  isCall: boolean,
+  r = 0.045,
+  q = 0.012
+): number {
+  if (!Number.isFinite(spot) || spot <= 0 || !Number.isFinite(strike) || strike <= 0) {
+    return 0;
+  }
+  const oneMinYears = 1 / TRADING_MINUTES_PER_YEAR;
+  const effectiveT = Math.max(oneMinYears, tYears);
+  const safeIv = Math.max(0.04, Number.isFinite(iv) && iv > 0 ? iv : 0.22);
+  if (effectiveT > 2 * oneMinYears) {
+    const bsNow = repriceOptionBSExact(spot, strike, effectiveT, safeIv, isCall, r, q);
+    const bsNextMin = repriceOptionBSExact(spot, strike, effectiveT - oneMinYears, safeIv, isCall, r, q);
+    return Math.min(0, bsNextMin - bsNow);
+  }
+  const dt = 0.5 * effectiveT;
+  const bsNow = repriceOptionBSExact(spot, strike, effectiveT, safeIv, isCall, r, q);
+  const bsNext = repriceOptionBSExact(spot, strike, Math.max(1e-7, effectiveT - dt), safeIv, isCall, r, q);
+  return Math.min(0, (bsNext - bsNow) * (oneMinYears / dt));
+}
 
 /**
  * Inverts Black-Scholes to solve for exact contract Implied Volatility from market mid price.
@@ -263,25 +300,7 @@ export function countTradingSessionsBetween(startIso: string, expIso: string): n
     return 0;
   }
   if (expIso < startIso) return -1;
-  if (expIso === startIso) return 0;
-  const diffDays = diffIsoDays(expIso, startIso);
-  if (diffDays <= 0) return 0;
-  if (diffDays > 60) {
-    return Math.max(1, Math.round((diffDays * 252) / 365));
-  }
-  const [sy, sm, sd] = startIso.split("-").map(Number);
-  const cursor = new Date(Date.UTC(sy, sm - 1, sd, 12, 0, 0));
-  let sessions = 0;
-  const maxSteps = Math.min(400, diffDays);
-  for (let i = 0; i < maxSteps; i++) {
-    cursor.setUTCDate(cursor.getUTCDate() + 1);
-    const curIso = cursor.toISOString().slice(0, 10);
-    if (getSessionBoundsEt(curIso).isTradingDay) {
-      sessions++;
-    }
-    if (curIso >= expIso) break;
-  }
-  return sessions;
+  return countNyseTradingDaysBetween(startIso, expIso);
 }
 
 /**
@@ -408,11 +427,7 @@ export function priceOptionWithSkew(input: SkewBlackScholesInput): SkewBlackScho
 
   const delta = isCall ? Math.exp(-q * T) * normCdf(d1) : -Math.exp(-q * T) * normCdf(-d1);
   const gamma = (Math.exp(-q * T) * normPdf(d1)) / (S * sigma * sqrtT);
-  const thetaAnnual =
-    -(discS * normPdf(d1) * sigma) / (2 * sqrtT) -
-    (isCall
-      ? r * discK * normCdf(d2) - q * discS * normCdf(d1)
-      : -r * discK * normCdf(-d2) + q * discS * normCdf(-d1));
+  const thetaPerMin = computeIntradayThetaPerMinute(S, K, T, sigma, isCall, r, q);
 
   return {
     mid: Math.round(mid * 100) / 100,
@@ -421,7 +436,7 @@ export function priceOptionWithSkew(input: SkewBlackScholesInput): SkewBlackScho
     iv: sigma,
     delta,
     gamma,
-    thetaPerDay: thetaAnnual / 252,
+    thetaPerDay: thetaPerMin * TRADING_MINUTES_PER_DAY,
   };
 }
 
@@ -451,6 +466,8 @@ export function reanchorDelayedContractsToSpot(params: {
   liveSpot: number;
   nowMs?: number;
   fetchedAtMs?: number;
+  quoteTimestampMs?: number;
+  quoteDelayMs?: number;
   fallbackIv?: number;
   forceReprice?: boolean;
 }): NormalizedOptionContract[] {
@@ -460,6 +477,8 @@ export function reanchorDelayedContractsToSpot(params: {
     liveSpot,
     nowMs = Date.now(),
     fetchedAtMs,
+    quoteTimestampMs,
+    quoteDelayMs,
     fallbackIv = 0.22,
     forceReprice = false,
   } = params;
@@ -467,10 +486,20 @@ export function reanchorDelayedContractsToSpot(params: {
     return Array.isArray(contracts) ? contracts.map((c) => ({ ...c })) : [];
   }
 
-  const refTimeMs =
+  // For DELAYED_CBOE quotes, subtract the actual 15-minute feed delay from fetchedAtMs
+  // unless an explicit delayed quoteTimestampMs was already supplied.
+  const effectiveDelayMs =
+    typeof quoteDelayMs === "number" && Number.isFinite(quoteDelayMs) && quoteDelayMs >= 0
+      ? quoteDelayMs
+      : DELAYED_CBOE_OFFSET_MS;
+  const baseFetchMs =
     typeof fetchedAtMs === "number" && Number.isFinite(fetchedAtMs) && fetchedAtMs > 0
       ? fetchedAtMs
       : nowMs;
+  const refTimeMs =
+    typeof quoteTimestampMs === "number" && Number.isFinite(quoteTimestampMs) && quoteTimestampMs > 0
+      ? quoteTimestampMs
+      : Math.max(1, baseFetchMs - effectiveDelayMs);
   const nowBase = computeBaseRemainingIntradayMins(nowMs);
   const refBase = computeBaseRemainingIntradayMins(refTimeMs);
   const todayIso = nowBase.etDate;
@@ -543,14 +572,8 @@ export function reanchorDelayedContractsToSpot(params: {
     const liveGreeks = computeBlackScholesGreeks(liveSpot, c.strike, tNow, contractIv);
     const liveDelta = isCall ? liveGreeks.deltaCall : liveGreeks.deltaPut;
     const bsNowExact = repriceOptionBSExact(liveSpot, c.strike, tNow, contractIv, isCall);
-    const bsNextDay = repriceOptionBSExact(
-      liveSpot,
-      c.strike,
-      Math.max(1 / (252 * 390), tNow - 1 / 252),
-      contractIv,
-      isCall
-    );
-    const liveTheta = Math.min(0, bsNextDay - bsNowExact);
+    const liveThetaPerMin = computeIntradayThetaPerMinute(liveSpot, c.strike, tNow, contractIv, isCall);
+    const liveTheta = liveThetaPerMin * TRADING_MINUTES_PER_DAY;
     const existingTheta = typeof c.theta === "number" && Number.isFinite(c.theta) ? c.theta : undefined;
 
     if (!shouldShiftQuotes || !(referenceSpot > 0) || !(rawMid > 0)) {
@@ -568,16 +591,21 @@ export function reanchorDelayedContractsToSpot(params: {
     const bsDelta = bsNowExact - bsRef;
 
     const shiftedMid = Number(Math.max(0.01, rawMid + bsDelta).toFixed(2));
+    // Scale bid/ask spread proportionally with repriced option mid rather than adding a constant scalar delta
+    const rawSpread = rawAsk > rawBid && rawBid > 0 ? rawAsk - rawBid : 0;
+    const rawRelSpread = rawMid > 0 && rawSpread > 0 ? rawSpread / rawMid : 0;
+    const scaledSpread = rawSpread > 0 ? Math.max(0.01, shiftedMid * rawRelSpread) : 0;
+
     const shiftedBid =
       rawBid > 0
-        ? Number(Math.max(0.01, rawBid + bsDelta).toFixed(2))
+        ? Number(Math.max(0.01, shiftedMid - 0.5 * scaledSpread).toFixed(2))
         : 0;
     const shiftedAsk =
       rawAsk > 0
         ? Number(
             Math.max(
-              shiftedBid > 0 ? shiftedBid + (rawAsk > rawBid ? 0.01 : 0) : 0.01,
-              rawAsk + bsDelta
+              shiftedBid > 0 ? shiftedBid + (rawSpread > 0 ? 0.01 : 0) : 0.01,
+              shiftedMid + 0.5 * scaledSpread
             ).toFixed(2)
           )
         : 0;
@@ -654,7 +682,7 @@ export function resolveContractsFromRawCacheEntry(
   return shifted.map((c) => ({ ...c }));
 }
 
-export interface GreekEnvelopeOptions {
+interface GreekEnvelopeOptions {
   strike?: number;
   tEntryYears?: number;
   tRemainingYears?: number;

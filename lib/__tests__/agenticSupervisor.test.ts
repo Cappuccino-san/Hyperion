@@ -198,7 +198,7 @@ test("supervisor tightens thresholds on trailing 5d drawdown >= $150 and vetoes 
   assert.equal(shouldRefreshSupervisorCheckpoint(policyWithDrawdown, 635, true, 0.5), true); // Zero-Gamma flip
 });
 
-test("runPostMarketAttribution runs counterfactual simulation and updates priors within [0.6, 1.6] bounds", async () => {
+test("runPostMarketAttribution runs counterfactual simulation and updates priors within [0.25, 1.50] bounds and <= +/-0.02/day drift", async () => {
   const baseTs = Math.floor(Date.parse("2026-11-13T14:30:00Z") / 1000);
   const bars: AttributionBar[] = [];
   for (let i = 0; i < 20; i++) {
@@ -281,8 +281,18 @@ test("runPostMarketAttribution runs counterfactual simulation and updates priors
     fs.readFileSync(path.join(tempCacheDir, "alpha-priors.json"), "utf-8")
   );
   assert.equal(persistedPriors.lastAttributionDate, "2026-11-13");
-  for (const val of Object.values(persistedPriors.featureWeights) as number[]) {
-    assert.ok(val >= 0.6 && val <= 1.6);
+  assert.equal(persistedPriors.priorStrengthM, 15);
+  for (const [key, val] of Object.entries(persistedPriors.featureWeights) as [string, number][]) {
+    if (key === "mtfDivergence") {
+      assert.equal(val, 0, "Purged anti-predictive mtfDivergence must remain 0");
+      continue;
+    }
+    assert.ok(val >= 0.25 && val <= 1.50, `Expected ${key} weight ${val} inside [0.25, 1.50]`);
+    const prev = priorsStart.featureWeights[key as keyof typeof priorsStart.featureWeights];
+    assert.ok(
+      Math.abs(val - prev) <= 0.0201,
+      `Expected ${key} daily drift |${val} - ${prev}| <= 0.02`
+    );
   }
 });
 

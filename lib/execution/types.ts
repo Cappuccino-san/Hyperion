@@ -8,6 +8,10 @@ export type PositionStatus = "OPEN" | "PARTIAL_TP1" | "CLOSED";
 export type SignalAction = "BUY_TO_OPEN" | "SELL_TO_CLOSE";
 export type DivergenceDirection = "BULL" | "BEAR" | "NO";
 export type ExitQuoteSource = "LIVE_CHAIN_BID" | "DELAYED_CBOE_BID" | "BS_FALLBACK";
+export type ChainMode = "LIVE_GEX" | "NO_LIVE_CHAIN";
+export type DiscordDeliveryStatus = "PENDING" | "SENT" | "FAILED";
+export type ExecutionMode = "PAPER_SHADOW" | "LIVE";
+export type ExitEvalMode = "hybrid_intrabar" | "pure_close_only";
 
 export const MAX_ENGINE_CACHE_ENTRIES = 64;
 
@@ -114,6 +118,19 @@ export interface OptionTradePosition {
   peakOptionPnlPct?: number;
   peakFavorableSpotMfePct?: number;
   originBackfill?: boolean;
+  hasLiveStructuralWalls?: boolean;
+  chainMode?: ChainMode;
+  noLiveChain?: boolean;
+  executionMode?: ExecutionMode;
+  discordDeliveryStatus?: DiscordDeliveryStatus;
+  /** Second-Order Taylor NetEV(K,T) per dollar ask at entry (4B cross-ticker ranking) */
+  taylorNetEv?: number;
+  /** Optional modeled entry Ask for live fill-vs-modeled slippage telemetry */
+  modeledEntryAsk?: number;
+  /** @deprecated Legacy read-only ledger compatibility; vertical spreads disabled in live routing (1A) */
+  isVerticalSpread?: boolean;
+  /** @deprecated Legacy read-only ledger compatibility; vertical spreads disabled in live routing (1A) */
+  spreadShortStrike?: number;
 }
 
 export interface TradeLifecycleAlert {
@@ -172,6 +189,19 @@ export interface TradeLifecycleAlert {
   callWall?: number;
   putWall?: number;
   zeroGamma?: number;
+  hasLiveStructuralWalls?: boolean;
+  chainMode?: ChainMode;
+  noLiveChain?: boolean;
+  executionMode?: ExecutionMode;
+  discordDeliveryStatus?: DiscordDeliveryStatus;
+  /** Second-Order Taylor NetEV(K,T) per dollar ask at entry (4B cross-ticker ranking) */
+  taylorNetEv?: number;
+  /** Optional modeled entry Ask for live fill-vs-modeled slippage telemetry */
+  modeledEntryAsk?: number;
+  /** @deprecated Legacy read-only ledger compatibility; vertical spreads disabled in live routing (1A) */
+  isVerticalSpread?: boolean;
+  /** @deprecated Legacy read-only ledger compatibility; vertical spreads disabled in live routing (1A) */
+  spreadShortStrike?: number;
 }
 
 export interface DailyTradeStore {
@@ -216,6 +246,8 @@ export interface DailyTradeStore {
       prev2Close?: number;
       bullTs?: number;
       bearTs?: number;
+      vwapCrossBullTs?: number;
+      vwapCrossBearTs?: number;
     }
   >;
 }
@@ -228,6 +260,10 @@ export interface SelectedOptionContract {
   robinhoodExp: string;
   robinhoodTab: string;
   dte: number;
+  /** NYSE trading-day DTE (1..2 for active 1-2DTE routing) */
+  tradingDte?: number;
+  /** Calendar days between session date and expiration */
+  calendarDte?: number;
   contractType: ContractType;
   contractLabel: string;
   optionBid?: number;
@@ -244,7 +280,15 @@ export interface SelectedOptionContract {
   altContractNote?: string;
   entryIv?: number;
   entryTYears?: number;
+  /** Second-Order Taylor NetEV(K,T) per dollar ask used for cross-ticker priority tie-breaking (4B) */
+  taylorNetEv?: number;
+  /** @deprecated Legacy read-only compatibility; vertical spreads disabled in live routing (1A) */
+  isVerticalSpread?: boolean;
+  /** @deprecated Legacy read-only compatibility; vertical spreads disabled in live routing (1A) */
+  spreadShortStrike?: number;
 }
+
+export type SelectedSmallAccountContract = SelectedOptionContract;
 
 export interface Candle5m {
   open: number;
@@ -293,6 +337,12 @@ export interface TradeEvaluationParams {
   contractsAlreadyAnchored?: boolean;
   /** True when live option-chain structural walls are active; false disables proxy Zero-Gamma setups */
   hasLiveStructuralWalls?: boolean;
+  /** Explicit chain mode tag for UI/audit parity */
+  chainMode?: ChainMode;
+  /** Exit evaluation mode: hybrid_intrabar (default) or pure_close_only (for A/B backtest reporting) */
+  exitEvalMode?: ExitEvalMode;
+  /** Execution mode: PAPER_SHADOW (default) or LIVE */
+  executionMode?: ExecutionMode;
   /** Optional explicit lag (minutes) since latest Flow VWAP cross / local 5m turn */
   entryLagMins?: number;
   signal?: AbortSignal;

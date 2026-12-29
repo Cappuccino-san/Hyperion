@@ -208,10 +208,10 @@ export function extractNormalizedTradesForTicker(
   const sym = ticker.toUpperCase();
   const byId = new Map<string, NormalizedChartTrade>();
 
-  // 1. Closed Positions
+  // 1. Closed Positions (strictly exclude originBackfill === true from live chart markers)
   if (serverTrades && Array.isArray(serverTrades.closedPositions)) {
     for (const pos of serverTrades.closedPositions) {
-      if (!pos || String(pos.ticker || "").toUpperCase() !== sym) continue;
+      if (!pos || pos.originBackfill === true || String(pos.ticker || "").toUpperCase() !== sym) continue;
       const id = String(pos.id || `${sym}-${pos.contractType}-${pos.openedTs || pos.openedAt}`);
       byId.set(id, {
         id,
@@ -233,10 +233,10 @@ export function extractNormalizedTradesForTicker(
     }
   }
 
-  // 2. Active Positions
+  // 2. Active Positions (strictly exclude originBackfill === true from live chart markers)
   if (serverTrades?.activePositions && typeof serverTrades.activePositions === "object") {
     for (const pos of Object.values(serverTrades.activePositions)) {
-      if (!pos || String(pos.ticker || "").toUpperCase() !== sym) continue;
+      if (!pos || pos.originBackfill === true || String(pos.ticker || "").toUpperCase() !== sym) continue;
       const id = String(pos.id || `${sym}-${pos.contractType}-${pos.openedTs || pos.openedAt}`);
       if (byId.has(id)) continue;
       byId.set(id, {
@@ -259,6 +259,7 @@ export function extractNormalizedTradesForTicker(
     const btoAlerts = serverTrades.alerts.filter(
       (a) =>
         a &&
+        a.originBackfill !== true &&
         String(a.ticker || "").toUpperCase() === sym &&
         !String(a.id || "").startsWith("radar-") &&
         a.setupName !== "Intraday Radar Briefing" &&
@@ -267,6 +268,7 @@ export function extractNormalizedTradesForTicker(
     const stcAlerts = serverTrades.alerts.filter(
       (a) =>
         a &&
+        a.originBackfill !== true &&
         String(a.ticker || "").toUpperCase() === sym &&
         !String(a.id || "").startsWith("radar-") &&
         a.action === "SELL_TO_CLOSE"
@@ -318,8 +320,10 @@ export function extractNormalizedTradesForTicker(
     }
   }
 
-  // 4. Fallback: Synthesize NormalizedChartTrade items from FSM signals only while server trades have not yet loaded
-  if (byId.size === 0 && !serverTrades?.loaded && Array.isArray(fsmSignals) && fsmSignals.length > 0) {
+  // 4. Legacy standalone fallback only when serverTrades is omitted or has no `loaded` lifecycle flag.
+  // Explicitly blocks transient `loaded === false` client-side FSM leakage into live charts.
+  const hasExplicitLoadLifecycle = serverTrades !== null && serverTrades !== undefined && typeof serverTrades.loaded === "boolean";
+  if (byId.size === 0 && !hasExplicitLoadLifecycle && Array.isArray(fsmSignals) && fsmSignals.length > 0) {
     fsmSignals.forEach((sig: any, idx: number) => {
       if (!sig) return;
       if (sig.ticker && String(sig.ticker).toUpperCase() !== sym) return;

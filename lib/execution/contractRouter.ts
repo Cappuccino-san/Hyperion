@@ -1,19 +1,19 @@
 import type { NormalizedOptionContract } from "@/lib/optionsExposure";
 import type { MarketRegimeId } from "@/lib/persistenceStore";
 import {
-  AFTERNOON_DTE_SHIFT_REM_MINS,
-  OTM_0DTE_BAN_REM_MINS,
-  STRICT_OTM_0DTE_BAN_REM_MINS,
-  getRemainingRthMinutes,
-  getSessionBoundsEt,
+  countNyseTradingDaysBetween,
   getTodayEt,
+  isValid1To2TradingDayExpiration,
 } from "@/lib/gaiaSessionGuards";
 import {
   selectOptimalSmallAccountContract,
   type ContractCandidateInput,
 } from "@/lib/alphaScorer";
 import { DEFAULT_HARD_OPTION_STOP_LOSS_PCT } from "@/lib/bracketOrderEngine";
-import { MAX_OPTION_DELTA, resolveMinOptionDelta } from "@/lib/positionSizer";
+import {
+  MAX_OPTION_DELTA,
+  resolveMinOptionDelta,
+} from "@/lib/positionSizer";
 import type { ContractType, SelectedOptionContract } from "@/lib/execution/types";
 import {
   MIN_REALISTIC_OPTION_IV,
@@ -28,6 +28,15 @@ import {
   repriceOptionBSExact,
   solveImpliedVol,
 } from "@/lib/execution/optionPricing";
+
+export interface SelectedSmallAccountContract extends SelectedOptionContract {
+  /** Second-Order Taylor NetEV(K,T) per dollar ask for cross-ticker 4B ranking */
+  taylorNetEv: number;
+  /** Exact NYSE trading days strictly after todayEt (guaranteed 1 or 2 for routed single-legs) */
+  tradingDte: number;
+  /** Raw calendar days between todayEt and expiration */
+  calendarDte: number;
+}
 
 export const MIN_TOLL_CLEARANCE_RATIO_15M = 0.30;
 export const LOW_DELTA_FRAGILITY_THRESHOLD = 0.22;
@@ -88,21 +97,31 @@ export function evaluateContractTollClearance(params: {
 }
 
 /**
- * Formats an ISO expiration date (YYYY-MM-DD) into clear human strings and Robinhood tab names
+ * Formats an ISO expiration date (YYYY-MM-DD) into clear human strings and Robinhood tab names.
+ * `dte` reports exact NYSE trading days strictly after `todayIso` (`tradingDte`), while
+ * `calendarDte` preserves raw calendar day separation (annotated in `expHuman` across weekends/holidays).
  */
 export function formatExpirationHuman(
   expIso: string,
   todayIso: string
-): { expHuman: string; robinhoodExp: string; robinhoodTab: string; dte: number } {
+): {
+  expHuman: string;
+  robinhoodExp: string;
+  robinhoodTab: string;
+  dte: number;
+  tradingDte: number;
+  calendarDte: number;
+} {
   try {
     const [ey, em, ed] = expIso.split("-").map(Number);
     const [ty, tm, td] = todayIso.split("-").map(Number);
     const expDate = new Date(Date.UTC(ey, em - 1, ed, 16, 0, 0));
     const todayDate = new Date(Date.UTC(ty, tm - 1, td, 16, 0, 0));
-    const diffDays = Math.round(
+    const calendarDte = Math.round(
       (expDate.getTime() - todayDate.getTime()) / (1000 * 60 * 60 * 24)
     );
-    const dte = diffDays;
+    const tradingDte = countNyseTradingDaysBetween(todayIso, expIso);
+    const dte = tradingDte;
 
     const fullMonths = [
       "January", "February", "March", "April", "May", "June",
@@ -117,30 +136,44 @@ export function formatExpirationHuman(
     const expMonth = monthNames[em - 1];
     const fullMonth = fullMonths[em - 1];
 
-    const robinhoodTab = `${fullMonth} ${ed} (${dte}d)`;
+    const robinhoodTab = `${fullMonth} ${ed} (${calendarDte}d)`;
     const robinhoodExp = `${expMonth} ${ed}, ${ey}`;
 
     let expHuman: string;
-    if (dte === 0) {
+    if (dte < 0) {
+      expHuman = `${expDayName}, ${expMonth} ${ed} (EXPIRED · ${dte} DTE)`;
+    } else if (dte === 0 && calendarDte === 0) {
       expHuman = `Today, ${expMonth} ${ed} (0 DTE · Same-Day)`;
-    } else if (dte === 1) {
+    } else if (dte === 1 && calendarDte === 1) {
       expHuman = `Tomorrow, ${expDayName} ${expMonth} ${ed} (1 DTE)`;
+    } else if (calendarDte !== tradingDte) {
+      expHuman = `${expDayName}, ${expMonth} ${ed} (${dte} DTE · ${calendarDte}d cal)`;
     } else {
       expHuman = `${expDayName}, ${expMonth} ${ed} (${dte} DTE)`;
     }
 
-    return { expHuman, robinhoodExp, robinhoodTab, dte };
+    return { expHuman, robinhoodExp, robinhoodTab, dte, tradingDte, calendarDte };
   } catch {
-    return { expHuman: expIso, robinhoodExp: expIso, robinhoodTab: expIso, dte: 1 };
+    return {
+      expHuman: expIso,
+      robinhoodExp: expIso,
+      robinhoodTab: expIso,
+      dte: -1,
+      tradingDte: -1,
+      calendarDte: -1,
+    };
   }
 }
 
 /**
- * Strict Sub-$1.00 Contract Selector & 1-Contract Position Sizer
+ * Strict Sub-$1.00 1-2 Trading-Day DTE Single-Leg Contract Selector & 1-Contract Position Sizer
  * - Fetches or uses real live/re-anchored option chains (never manufactures fake dates/prices)
+ * - Expiration Firewall (1A): strictly 1 <= NYSE trading DTE <= 2 (0DTE single-legs, >2DTE,
+ *   expired < todayEt, and vertical debit spreads are strictly rejected)
  * - Price Cap: strictly $0.15 <= ask <= $0.99 (1 contract max, <= $100 outlay)
- * - Delta & Payoff Routing: conditions |delta| floor on microstructural regime / |Pe|
- *   and ranks candidates by Second-Order Taylor NetEV(K,T) with 0.22 spread-to-edge veto
+ * - Delta & Payoff Routing: conditions |delta| floor on microstructural regime / |Pe|,
+ *   enforces evaluateContractTollClearance inside the candidate loop, and ranks candidates
+ *   directly by Second-Order Taylor NetEV(K,T) (returning `taylorNetEv` for 4B cross-ticker ranking)
  * - SPXW routing: maps to liquid SPY contract matching underlying SPX move
  */
 export async function selectSmallAccountContract(params: {
@@ -163,8 +196,9 @@ export async function selectSmallAccountContract(params: {
   dataSource?: string;
   referenceSpotPrice?: number;
   contractsAlreadyAnchored?: boolean;
+  spotLagPct?: number;
   signal?: AbortSignal;
-}): Promise<SelectedOptionContract | null> {
+}): Promise<SelectedSmallAccountContract | null> {
   const {
     ticker,
     contractType,
@@ -183,8 +217,12 @@ export async function selectSmallAccountContract(params: {
     dataSource,
     referenceSpotPrice,
     contractsAlreadyAnchored,
+    spotLagPct,
     signal,
   } = params;
+
+  void preferredDte;
+  void spotLagPct;
 
   if (signal?.aborted) return null;
   let contracts = params.contracts;
@@ -192,7 +230,6 @@ export async function selectSmallAccountContract(params: {
   const isSpxw = sym === "SPXW" || sym === "SPX";
   const todayEt = nowEt ? formatEtIsoDate(nowEt) : getTodayEt();
   const etTime = getNowEtTime(nowEt);
-  const sessionBounds = getSessionBoundsEt(todayEt);
   const typeLetter = contractType === "CALL" ? "C" : "P";
   const isCall = contractType === "CALL";
 
@@ -244,19 +281,10 @@ export async function selectSmallAccountContract(params: {
 
   if (contracts && contracts.length > 0) {
     const validCandidates: ContractCandidateInput[] = [];
-    const minsRemaining = getRemainingRthMinutes(etTime.totalMinutes, sessionBounds);
-    const isShortHorizon0Dte =
-      sessionBounds.isEarlyClose || minsRemaining <= OTM_0DTE_BAN_REM_MINS;
-    const isAfternoon =
-      sessionBounds.isEarlyClose || minsRemaining <= AFTERNOON_DTE_SHIFT_REM_MINS;
-    const hasFutureExpirations = contracts.some(
-      (item) => typeof item.expiration === "string" && /^\d{4}-\d{2}-\d{2}$/.test(item.expiration) && item.expiration > todayEt
-    );
     const effectiveAtr5m =
       typeof atr5m === "number" && Number.isFinite(atr5m) && atr5m > 0
         ? (isSpxw ? atr5m / 10 : atr5m)
         : 0;
-    const spotStopDist = Math.abs(effectiveSpot - effectiveStopLoss);
 
     const minOptionDelta = resolveMinOptionDelta({
       regime,
@@ -265,7 +293,6 @@ export async function selectSmallAccountContract(params: {
     });
     const highIvFallbackCandidates: typeof validCandidates = [];
     let hasPricedOutNearAtm = false;
-    let hasRejectedFragileNearAtm0Dte = false;
     const fallbackMinDelta = Math.min(minOptionDelta, 0.18);
     const normRemEm =
       typeof remainingExpectedMove === "number" && remainingExpectedMove > 0
@@ -296,6 +323,13 @@ export async function selectSmallAccountContract(params: {
         }
         continue;
       }
+
+      // 1A Strict Expiration Firewall: reject expired (< todayEt), same-day 0DTE (=== todayEt),
+      // non-trading dates, and >2 trading-day expirations; admit ONLY 1 <= NYSE trading DTE <= 2.
+      if (c.expiration <= todayEt || !isValid1To2TradingDayExpiration(todayEt, c.expiration)) {
+        continue;
+      }
+
       if (askPrice < 0.15) continue;
 
       const absDelta = typeof c.delta === "number" && Number.isFinite(c.delta) ? Math.abs(c.delta) : 0;
@@ -312,75 +346,18 @@ export async function selectSmallAccountContract(params: {
       const passesPrimaryTier = absDelta >= minOptionDelta && otmDist <= maxOtmDistance;
       if (!passesPrimaryTier && otmDist > maxFallbackOtmDistance) continue;
 
-      const { expHuman, robinhoodExp, robinhoodTab, dte } = formatExpirationHuman(c.expiration, todayEt);
-      // Institutional liquidity firewall: reject ghost contracts with OI < 100 (unless 0DTE volume >= 250)
-      const contractOi = Number(c.openInterest ?? 0);
-      const contractVol = Number(c.volume ?? 0);
-      if (contractOi < 100 && !(dte === 0 && contractVol >= 250)) {
+      const { expHuman, robinhoodExp, robinhoodTab, dte, tradingDte } = formatExpirationHuman(
+        c.expiration,
+        todayEt
+      );
+      if (!Number.isFinite(tradingDte) || tradingDte < 1 || tradingDte > 2) {
         continue;
-      }
-      const minAskFloor = dte === 0 ? 0.45 : 0.15;
-      if (askPrice < minAskFloor) {
-        continue;
-      }
-      if (
-        !Number.isFinite(dte) ||
-        dte < 0 ||
-        c.expiration < todayEt ||
-        ((Boolean(nowEt) || hasFutureExpirations) && etTime.totalMinutes >= sessionBounds.rthCloseMins && dte <= 0)
-      ) {
-        continue;
-      }
-      if (dte === 0 && isShortHorizon0Dte) {
-        if (sessionBounds.isEarlyClose && hasFutureExpirations) {
-          continue;
-        }
-        const isStrictOtmBan =
-          sessionBounds.isEarlyClose || minsRemaining <= STRICT_OTM_0DTE_BAN_REM_MINS;
-        const isBannedOtm0Dte = isStrictOtmBan
-          ? isCall
-            ? c.strike > effectiveSpot
-            : c.strike < effectiveSpot
-          : isCall
-            ? c.strike > Math.ceil(effectiveSpot)
-            : c.strike < Math.floor(effectiveSpot);
-        if (isBannedOtm0Dte) {
-          continue;
-        }
       }
 
-      // 0DTE Convexity / Hard-Stop Gap-Through Guard:
-      // Reject 0DTE contracts where a routine 0.5 * ATR5m adverse wiggle (strictly inside stopLossSpot)
-      // already breaches the -45% option hard stop at Bid after 1 bar (5m).
-      if (
-        dte === 0 &&
-        effectiveAtr5m > 0 &&
-        spotStopDist > 0 &&
-        0.5 * effectiveAtr5m < spotStopDist * 0.90
-      ) {
-        const candTYears = computeRemainingYearsToExpiration(
-          (nowEt ?? new Date()).getTime(),
-          0
-        );
-        const candAskIv = solveImpliedVol(askPrice, effectiveSpot, c.strike, candTYears, isCall);
-        const adverseSpot = isCall
-          ? effectiveSpot - 0.5 * effectiveAtr5m
-          : effectiveSpot + 0.5 * effectiveAtr5m;
-        const tAdverse = Math.max(1 / 525600, candTYears - 5 / (252 * 390));
-        const bsAdverseMid = repriceOptionBSExact(adverseSpot, c.strike, tAdverse, candAskIv, isCall);
-        const halfSpread = Math.max(0.01, (askPrice - effectiveBid) / 2);
-        const modeledAdverseBid = Math.max(0.01, bsAdverseMid - halfSpread);
-        const rawHardStop = Math.max(
-          0.05,
-          askPrice * (1 - DEFAULT_HARD_OPTION_STOP_LOSS_PCT / 100)
-        );
-        const hardStopBid = Number(
-          (Math.round((rawHardStop + Number.EPSILON) * 100) / 100).toFixed(2)
-        );
-        if (modeledAdverseBid <= hardStopBid) {
-          hasRejectedFragileNearAtm0Dte = true;
-          continue;
-        }
+      // Institutional liquidity firewall: reject ghost contracts with OI < 100
+      const contractOi = Number(c.openInterest ?? 0);
+      if (contractOi < 100) {
+        continue;
       }
 
       const normZeroDteCw = typeof zeroDteCallWall === "number" && zeroDteCallWall > 0
@@ -392,19 +369,22 @@ export async function selectSmallAccountContract(params: {
         continue;
       }
       const floorSupport = normZeroDtePw > 0 && normZeroDtePw < effectiveSpot ? normZeroDtePw : 0;
-      const putFloorBuffer = dte === 0 && !passesPrimaryTier ? 0 : Math.max(0.5, effectiveSpot * 0.0027);
+      const putFloorBuffer = Math.max(0.5, effectiveSpot * 0.0027);
       if (contractType === "PUT" && floorSupport > 0 && c.strike < floorSupport - putFloorBuffer) {
-        if (dte === 0) hasRejectedFragileNearAtm0Dte = true;
         continue;
       }
-      // Never buy a far-OTM 0DTE fallback contract whose strike is strictly beyond Target 2 ($0 intrinsic even at T2)
-      if (dte === 0 && !passesPrimaryTier && effectiveTarget2 > 0) {
-        if (isCall && effectiveTarget2 > effectiveSpot && c.strike > Math.ceil(effectiveTarget2)) {
-          hasRejectedFragileNearAtm0Dte = true;
-          continue;
-        }
-        if (!isCall && effectiveTarget2 < effectiveSpot && c.strike < Math.floor(effectiveTarget2)) {
-          hasRejectedFragileNearAtm0Dte = true;
+
+      // 1A: Run toll-clearance gate INSIDE candidate loop BEFORE picking the winner
+      if (effectiveAtr5m > 0) {
+        const candToll = evaluateContractTollClearance({
+          absDelta,
+          atr5m: effectiveAtr5m,
+          bid: effectiveBid,
+          ask: askPrice,
+          dailyTheta: typeof c.theta === "number" ? c.theta : undefined,
+          thetaWindowMins: 15,
+        });
+        if (!candToll.allowed) {
           continue;
         }
       }
@@ -426,12 +406,8 @@ export async function selectSmallAccountContract(params: {
     const usingHighIvFallback =
       validCandidates.length === 0 &&
       highIvFallbackCandidates.length > 0 &&
-      (hasPricedOutNearAtm || hasRejectedFragileNearAtm0Dte) &&
+      hasPricedOutNearAtm &&
       regime !== "POS_GAMMA_PIN";
-    const effectivePreferredDte =
-      isShortHorizon0Dte && hasFutureExpirations && preferredDte === "0DTE"
-        ? "1-2DTE"
-        : preferredDte;
     const selection = selectOptimalSmallAccountContract({
       candidates: validCandidates.length > 0
         ? validCandidates
@@ -445,8 +421,8 @@ export async function selectSmallAccountContract(params: {
       isSpxw,
       zeroDteCallWall,
       zeroDtePutWall,
-      isAfternoon,
-      preferredDte: effectivePreferredDte,
+      isAfternoon: false,
+      preferredDte: "1-2DTE",
       regime,
       absImpulsePeclet,
       remainingExpectedMove:
@@ -455,7 +431,7 @@ export async function selectSmallAccountContract(params: {
           : undefined,
       etMins: etTime.totalMinutes,
       nowMs: (nowEt ?? new Date()).getTime(),
-      minDeltaOverride: usingHighIvFallback ? fallbackMinDelta : undefined,
+      minDeltaOverride: usingHighIvFallback ? fallbackMinDelta : minOptionDelta,
       maxOtmDistOverride: usingHighIvFallback ? maxFallbackOtmDistance : undefined,
       preferMultiDteInHighIv: usingHighIvFallback,
     });
@@ -471,6 +447,10 @@ export async function selectSmallAccountContract(params: {
       const expHuman = chosen.expHuman;
       const robinhoodExp = chosen.robinhoodExp;
       const robinhoodTab = chosen.robinhoodTab;
+      const { tradingDte, calendarDte } = formatExpirationHuman(c.expiration, todayEt);
+      const taylorNetEv = Number(
+        (Number.isFinite(chosen.netEv) ? chosen.netEv : 0).toFixed(4)
+      );
 
       const entryAsk = ask > 0 ? ask : mid;
       if (entryAsk > 1.00 || entryAsk < 0.15) {
@@ -501,7 +481,7 @@ export async function selectSmallAccountContract(params: {
       const nowEpochMs = (nowEt ?? new Date()).getTime();
       const tYears = /^\d{4}-\d{2}-\d{2}$/.test(c.expiration)
         ? computeRemainingYearsForExpirationIso(nowEpochMs, c.expiration)
-        : computeRemainingYearsToExpiration(nowEpochMs, Math.max(0, dte));
+        : computeRemainingYearsToExpiration(nowEpochMs, Math.max(1, dte));
       const rawChainIv =
         typeof c.iv === "number" && Number.isFinite(c.iv) && c.iv > 0
           ? c.iv > 4
@@ -559,6 +539,9 @@ export async function selectSmallAccountContract(params: {
         robinhoodExp,
         robinhoodTab,
         dte,
+        tradingDte,
+        calendarDte,
+        taylorNetEv,
         contractType,
         contractLabel,
         optionBid: bid,

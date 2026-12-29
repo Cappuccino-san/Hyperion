@@ -4,7 +4,11 @@ import path from "path";
 import crypto from "crypto";
 import { getPersistenceCacheDir } from "@/lib/persistenceStore";
 
-export type ExecutionRole = "leader" | "observer" | "auto";
+export type ExecutionRole = "leader" | "observer" | "follower" | "auto";
+
+export function isNonLeaderRole(role: ExecutionRole): boolean {
+  return role === "observer" || role === "follower";
+}
 
 export interface ExecutionLeasePayload {
   instanceId: string;
@@ -32,10 +36,43 @@ export function getProcessInstanceId(): string {
 
 export function getExecutionRole(): ExecutionRole {
   const raw = (process.env.HYPERION_EXECUTION_ROLE || "auto").trim().toLowerCase();
-  if (raw === "leader" || raw === "observer" || raw === "auto") {
+  if (raw === "leader" || raw === "observer" || raw === "follower" || raw === "auto") {
     return raw;
   }
   return "auto";
+}
+
+function renameWithWindowsRetrySync(
+  tmpPath: string,
+  destPath: string,
+  serializedFallback: string
+): void {
+  const backoffsMs = [5, 15, 30];
+  let lastErr: any = null;
+  for (let attempt = 0; attempt <= backoffsMs.length; attempt++) {
+    try {
+      fs.renameSync(tmpPath, destPath);
+      return;
+    } catch (err: any) {
+      lastErr = err;
+      const code = err?.code;
+      const isRetryable = code === "EPERM" || code === "EBUSY" || code === "EACCES";
+      if (!isRetryable && code !== "EXDEV") {
+        throw err;
+      }
+      if (attempt < backoffsMs.length && isRetryable) {
+        const until = Date.now() + backoffsMs[attempt];
+        while (Date.now() < until) {
+          // Short bounded backoff for Windows file-handle contention
+        }
+        continue;
+      }
+      // Final fallback on Windows locked handle / cross-device rename
+      fs.writeFileSync(destPath, serializedFallback, "utf-8");
+      return;
+    }
+  }
+  if (lastErr) throw lastErr;
 }
 
 export function getExecutionLeasePath(): string {
@@ -73,7 +110,7 @@ export function acquireCrossProcessExecutionLease(params?: {
   const role = params?.forceRole ?? getExecutionRole();
   const instanceId = params?.instanceId ?? getProcessInstanceId();
 
-  if (role === "observer") {
+  if (isNonLeaderRole(role)) {
     const existing = readLeasePayloadSafe(getExecutionLeasePath());
     return {
       acquired: false,
@@ -112,12 +149,13 @@ export function acquireCrossProcessExecutionLease(params?: {
     expiresAtMs: nowMs + ttlMs,
   };
 
-  // Same-owner refresh via temp file + atomic renameSync (zero unlinkSync TOCTOU window)
+  // Same-owner refresh via temp file + Windows EPERM/EBUSY retry atomic renameSync
   if (existing && existing.instanceId === instanceId) {
     const tmpLease = `${leasePath}.tmp.${process.pid}.${nowMs}`;
+    const serialized = JSON.stringify(payload, null, 2);
     try {
-      fs.writeFileSync(tmpLease, JSON.stringify(payload, null, 2), "utf-8");
-      fs.renameSync(tmpLease, leasePath);
+      fs.writeFileSync(tmpLease, serialized, "utf-8");
+      renameWithWindowsRetrySync(tmpLease, leasePath, serialized);
       return {
         acquired: true,
         holderInstanceId: instanceId,
@@ -180,7 +218,7 @@ export function isExecutionLeader(params?: {
   instanceId?: string;
   nowMs?: number;
 }): boolean {
-  if (getExecutionRole() === "observer") return false;
+  if (isNonLeaderRole(getExecutionRole())) return false;
   const instanceId = params?.instanceId ?? getProcessInstanceId();
   const nowMs = params?.nowMs ?? Date.now();
   const existing = readLeasePayloadSafe(getExecutionLeasePath());

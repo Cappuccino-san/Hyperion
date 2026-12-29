@@ -132,16 +132,16 @@ test("Gaia/Heatmap parity: resolveEffectiveOpenInterest weights OI=0 volume at 0
 test("SPXW surface latency & aggregate parity: computeOptionsAnalytics handles 10 expirations fast & exact", () => {
   const spot = 6750;
   const exps = [
-    "2026-11-19",
-    "2026-11-20",
-    "2026-11-23",
-    "2026-11-24",
-    "2026-11-25",
-    "2026-11-27",
-    "2026-11-30",
-    "2026-12-04",
-    "2026-12-11",
-    "2026-12-18",
+    "2099-11-19",
+    "2099-11-20",
+    "2099-11-23",
+    "2099-11-24",
+    "2099-11-25",
+    "2099-11-27",
+    "2099-11-30",
+    "2099-12-04",
+    "2099-12-11",
+    "2099-12-18",
   ];
   const contracts: NormalizedOptionContract[] = [];
   for (const exp of exps) {
@@ -339,16 +339,16 @@ test("Agentic Supervisor attribution updates setupStats & computes local MTF div
 // ============================================================================
 
 test("Profit Ratchet: strict pessimistic intrabar ordering tests standing floor BEFORE raising peak", () => {
-  // Entering bar t, prior peak was +35% -> standing floor is +12% Profit Lock (+28% -> +12%).
-  // Bar t drops to -10% adverse AND spikes to +80% favorable.
-  // Pessimistic causal ordering MUST stop at +12% lock and MUST NOT raise peak to +80% or fire TP50.
+  // Entering bar t, prior peak was +65% -> standing intrabar floor is +25% (PROFIT_LOCK_60).
+  // Bar t drops to -10% adverse AND spikes to +110% favorable.
+  // Pessimistic causal ordering MUST stop at +25% lock and MUST NOT raise peak to +110%.
   const evalRes = evaluateOptionProfitRatchet({
     isCall: true,
-    prevPeakOptionPnlPct: 35,
+    prevPeakOptionPnlPct: 65,
     adverseOptionPnlPct: -10,
     closeOptionPnlPct: 65,
-    favorableOptionPnlPct: 80,
-    openOptionPnlPct: 20,
+    favorableOptionPnlPct: 110,
+    openOptionPnlPct: 40,
     chi: 0.72,
     netFluxJ: 1.2,
     hasPostEntryBarElapsed: true,
@@ -356,24 +356,24 @@ test("Profit Ratchet: strict pessimistic intrabar ordering tests standing floor 
   });
 
   assert.equal(evalRes.triggered, true);
-  assert.equal(evalRes.armedTier, "PROFIT_LOCK_28");
-  assert.equal(evalRes.armedFloorPct, 12);
-  assert.equal(evalRes.fillPnlPct, 12);
+  assert.equal(evalRes.armedTier, "PROFIT_LOCK_60");
+  assert.equal(evalRes.armedFloorPct, 25);
+  assert.equal(evalRes.fillPnlPct, 25);
   assert.equal(
     evalRes.nextPeakOptionPnlPct,
-    35,
+    65,
     "Must NOT update peak from bar t favorable wick after stopping out on adverse wick"
   );
 });
 
-test("Profit Ratchet: progressive tiers (+28->+12%, +60->+25%, +100->max(+55%, peak-25%/35%)) & SPY +213.64% lock", () => {
+test("Profit Ratchet: progressive tiers (+40->+10%, +60->+25%, +100->max(+55%, peak-25%/35%)) & SPY +213.64% lock", () => {
   assert.deepEqual(
-    resolveRatchetFloorForPeak({ peakOptionPnlPct: 27.9, isCall: true, chi: 0.7, netFluxJ: 1 }),
+    resolveRatchetFloorForPeak({ peakOptionPnlPct: 39.9, isCall: true, chi: 0.7, netFluxJ: 1 }),
     { tier: "NONE", floorPct: null }
   );
   assert.deepEqual(
-    resolveRatchetFloorForPeak({ peakOptionPnlPct: 28, isCall: true, chi: 0.7, netFluxJ: 1 }),
-    { tier: "PROFIT_LOCK_28", floorPct: 12 }
+    resolveRatchetFloorForPeak({ peakOptionPnlPct: 40, isCall: true, chi: 0.7, netFluxJ: 1 }),
+    { tier: "PROFIT_LOCK_40", floorPct: 10 }
   );
   assert.deepEqual(
     resolveRatchetFloorForPeak({ peakOptionPnlPct: 60, isCall: true, chi: 0.7, netFluxJ: 1 }),
@@ -492,7 +492,7 @@ test("NYSE Calendar: 2026-11-27 Black Friday closes strictly at 13:00 ET & 2027 
   assert.equal(bf2026.isEarlyClose, true);
   assert.equal(bf2026.rthCloseMins, 780); // 13:00 ET
   assert.equal(bf2026.eodFlatMins, 775); // 12:55 ET
-  assert.equal(bf2026.entryCutoffMins, 690); // 11:30 ET
+  assert.equal(bf2026.entryCutoffMins, 605); // 10:05 ET opening-drive cutoff
 
   // Nov 27, 2026 is EST (UTC-5): 12:45 ET = 17:45 UTC, 13:05 ET = 18:05 UTC
   assert.equal(isMarketOpen(new Date("2026-11-27T17:45:00Z")).open, true);
@@ -569,8 +569,8 @@ test("Broker Seam: resolveExecutionMode stays strictly PAPER_SHADOW even with br
 
 test("Broker Seam: evaluatePreTradeRiskGate fails closed on halt, cutoff, stale quote, outlay & spread", () => {
   resetOrderIdempotencyCacheForTests();
-  // Wednesday 2026-11-18 11:00:00 ET = 16:00:00 UTC (EST = UTC-5)
-  const inWindowEt = new Date("2026-11-18T16:00:00Z");
+  // Wednesday 2026-11-18 09:50:00 ET = 14:50:00 UTC (EST = UTC-5)
+  const inWindowEt = new Date("2026-11-18T14:50:00Z");
   const validReq: BrokerOrderRequest = {
     ticker: "SPY",
     symbol: "SPY261118C00752000",
@@ -666,7 +666,7 @@ test("Broker Seam: evaluatePreTradeRiskGate fails closed on halt, cutoff, stale 
 
 test("Broker Seam: dispatchBrokerOrder enforces clientOrderId idempotency & stays PAPER_SHADOW", async () => {
   resetOrderIdempotencyCacheForTests();
-  const inWindowEt = new Date("2026-11-18T16:05:00Z");
+  const inWindowEt = new Date("2026-11-18T14:55:00Z"); // 09:55:00 ET
   const req: BrokerOrderRequest = {
     ticker: "SPY",
     symbol: "SPY261118C00752000",
@@ -732,8 +732,8 @@ test("Broker Seam: reconcileLedgerVsBrokerPositions flags missing, phantom, and 
 // 6. 2026-11-19 TREND-HOLD RATCHET, 15M OPENING SHIELD & SHAKEOUT RECOVERY
 // ============================================================================
 
-test("2026-11-19 Profit Lock Ratchet: +54.9% peak arms +28%->+12% floor and locks +12% intrabar on pullback to +8.5%", () => {
-  const res = evaluateOptionProfitRatchet({
+test("2026-11-19 Profit Lock Ratchet: +54.9% peak arms +40%->+10% close-only lock (survives intrabar wick, locks on 5m close <= +10%)", () => {
+  const intrabarWickOnly = evaluateOptionProfitRatchet({
     isCall: false,
     prevPeakOptionPnlPct: 54.88,
     adverseOptionPnlPct: 8.54,
@@ -747,12 +747,28 @@ test("2026-11-19 Profit Lock Ratchet: +54.9% peak arms +28%->+12% floor and lock
     isAlignedTrendRegime: true,
     heldMinutes: 6,
     onFavorableSideOfVwap: true,
-    evaluateOnCloseOnly: false,
+    exitEvalMode: "hybrid_intrabar",
   });
+  assert.equal(intrabarWickOnly.triggered, false, "PROFIT_LOCK_40 is evaluated on 5m close only in hybrid_intrabar mode");
 
-  assert.equal(res.triggered, true, "Intrabar Bid ratchet must protect +12% floor after +54.9% peak");
-  assert.equal(res.armedTier, "PROFIT_LOCK_28");
-  assert.equal(res.fillPnlPct, 12);
+  const closeBreach = evaluateOptionProfitRatchet({
+    isCall: false,
+    prevPeakOptionPnlPct: 54.88,
+    adverseOptionPnlPct: 6.5,
+    closeOptionPnlPct: 8.54,
+    favorableOptionPnlPct: 45.0,
+    openOptionPnlPct: 40.0,
+    chi: 0.22,
+    netFluxJ: -1.8,
+    hasPostEntryBarElapsed: true,
+    fluxFlippedAgainst: false,
+    isAlignedTrendRegime: true,
+    heldMinutes: 6,
+    onFavorableSideOfVwap: true,
+    exitEvalMode: "hybrid_intrabar",
+  });
+  assert.equal(closeBreach.triggered, true, "5m close <= +10% must trigger PROFIT_LOCK_40");
+  assert.equal(closeBreach.armedTier, "PROFIT_LOCK_40");
 });
 
 test("Profit Ratchet: Chop/Counter-Trend regime (isAlignedTrendRegime=false) still locks profit on confirmed 5m close after +60% MFE", () => {
@@ -778,7 +794,7 @@ test("Profit Ratchet: Chop/Counter-Trend regime (isAlignedTrendRegime=false) sti
   assert.equal(res.fillPnlPct, 22.0);
 });
 
-test("Shakeout Recovery: < +25% ratchet exit unlocks same-direction continuation after 15m when Flow VWAP + SMA34 breakdown confirms", () => {
+test("Profit-Gated Continuation: >= +10% ratchet exit unlocks same-direction continuation after 15m; < +10% is blocked", () => {
   const closedTs = 1795099278; // 9:41:18 AM ET
   const tooEarly = evaluateLeg2StructuralGate({
     direction: "PUT",
@@ -794,8 +810,8 @@ test("Shakeout Recovery: < +25% ratchet exit unlocks same-direction continuation
       closedTs,
       btoSpotPrice: 737.2,
       closedSpotPrice: 736.73,
-      pnlOptionPct: 8.54,
-      exitReason: "OPTION PROFIT RATCHET (+30% -> BREAKEVEN LOCK)",
+      pnlOptionPct: 12.5,
+      exitReason: "OPTION PROFIT RATCHET (+40% -> +10% PROFIT LOCK)",
     },
     testedPutWallOrMinus1Sigma: false,
     testedCallWallOrPlus1Sigma: false,
@@ -805,11 +821,11 @@ test("Shakeout Recovery: < +25% ratchet exit unlocks same-direction continuation
     deltaChi6Bar: -0.06,
     impulsePeclet: -2.1,
   });
-  assert.equal(tooEarly.allowed, false, "Must wait >= 15m cooldown before shakeout recovery");
+  assert.equal(tooEarly.allowed, false, "Must wait >= 15m cooldown before continuation");
 
-  const confirmed = evaluateLeg2StructuralGate({
+  const sub10Blocked = evaluateLeg2StructuralGate({
     direction: "PUT",
-    etMins: 615, // 10:15 AM ET (34m elapsed)
+    etMins: 615,
     nowTsSec: closedTs + 2040,
     spotPrice: 732.8,
     prevSpotPrice: 733.9,
@@ -821,8 +837,8 @@ test("Shakeout Recovery: < +25% ratchet exit unlocks same-direction continuation
       closedTs,
       btoSpotPrice: 737.2,
       closedSpotPrice: 736.73,
-      pnlOptionPct: 8.54,
-      exitReason: "OPTION PROFIT RATCHET (+30% -> BREAKEVEN LOCK)",
+      pnlOptionPct: 8.54, // < +10% threshold
+      exitReason: "OPTION PROFIT RATCHET (+40% -> +10% PROFIT LOCK)",
     },
     testedPutWallOrMinus1Sigma: false,
     testedCallWallOrPlus1Sigma: false,
@@ -832,7 +848,34 @@ test("Shakeout Recovery: < +25% ratchet exit unlocks same-direction continuation
     deltaChi6Bar: -0.08,
     impulsePeclet: -2.4,
   });
-  assert.equal(confirmed.allowed, true, "Confirmed Flow VWAP + SMA34 breakdown after < +25% ratchet shakeout must unlock continuation PUT");
+  assert.equal(sub10Blocked.allowed, false, "Leg 1 < +10% must NOT unlock same-direction continuation");
+
+  const confirmed = evaluateLeg2StructuralGate({
+    direction: "PUT",
+    etMins: 600, // 10:00 AM ET (19m elapsed, inside < 10:05 ET opening-drive window)
+    nowTsSec: closedTs + 1140,
+    spotPrice: 732.8,
+    prevSpotPrice: 733.9,
+    zeroGamma: 752.1,
+    flowVwap: 736.8,
+    sma34: 734.6,
+    leg1Trade: {
+      contractType: "PUT",
+      closedTs,
+      btoSpotPrice: 737.2,
+      closedSpotPrice: 736.73,
+      pnlOptionPct: 12.5,
+      exitReason: "OPTION PROFIT RATCHET (+40% -> +10% PROFIT LOCK)",
+    },
+    testedPutWallOrMinus1Sigma: false,
+    testedCallWallOrPlus1Sigma: false,
+    has5mBullDiv: false,
+    has5mBearDiv: false,
+    impulseChi: 0.24,
+    deltaChi6Bar: -0.08,
+    impulsePeclet: -2.4,
+  });
+  assert.equal(confirmed.allowed, true, "Confirmed Flow VWAP + SMA34 breakdown after >= +10% Leg-1 profit must unlock continuation PUT");
 });
 
 // ============================================================================
@@ -1048,7 +1091,7 @@ test("2026-11-27 SPY 728C: Intrabar Bid +60%->+25% Profit Lock protects +60.98% 
 });
 
 test("2026-11-27 SPY 728C: -2.44% ratchet scratch unlocks same-direction CALL continuation after >= 15m even with overhead zeroGamma", () => {
-  const closedTs = Math.floor(Date.parse("2026-11-27T15:45:00Z") / 1000); // 10:45 AM ET
+  const closedTs = Math.floor(Date.parse("2026-11-27T14:42:00Z") / 1000); // 09:42 AM ET
   const leg1Scratch: OptionTradePosition = {
     id: "SPY-CALL-1795793700",
     ticker: "SPY",
@@ -1072,14 +1115,14 @@ test("2026-11-27 SPY 728C: -2.44% ratchet scratch unlocks same-direction CALL co
     closedAt: "10:45 AM",
     closedTs,
     closedSpotPrice: 725.2,
-    pnlOptionPct: -2.44,
-    exitReason: "OPTION PROFIT RATCHET (+60% -> +25% PROFIT LOCK)",
+    pnlOptionPct: 12.5,
+    exitReason: "OPTION PROFIT RATCHET (+40% -> +10% PROFIT LOCK)",
   };
 
   // < 15m cooldown must block
   const tooSoonGate = evaluateLeg2StructuralGate({
     direction: "CALL",
-    etMins: 655, // 10:55 AM ET (+10m)
+    etMins: 592, // 09:52 AM ET (+10m)
     nowTsSec: closedTs + 600,
     spotPrice: 726.1,
     prevSpotPrice: 725.6,
@@ -1102,8 +1145,8 @@ test("2026-11-27 SPY 728C: -2.44% ratchet scratch unlocks same-direction CALL co
   // >= 15m cooldown with opposing flux must block
   const negativeFluxGate = evaluateLeg2StructuralGate({
     direction: "CALL",
-    etMins: 665, // 11:05 AM ET (+20m)
-    nowTsSec: closedTs + 1200,
+    etMins: 600, // 10:00 AM ET (+18m)
+    nowTsSec: closedTs + 1080,
     spotPrice: 726.1,
     prevSpotPrice: 725.6,
     zeroGamma: 730.1,
@@ -1123,10 +1166,10 @@ test("2026-11-27 SPY 728C: -2.44% ratchet scratch unlocks same-direction CALL co
   assert.equal(negativeFluxGate.allowed, false, "Bearish/negative flux must block CALL shakeout recovery");
 
   // >= 15m cooldown + strong bullish advection (below overhead zeroGamma 730.1) must unlock
-  const reEntryTs = closedTs + 1200; // 11:05 AM ET (etTotalMinutes = 665 <= 690 Black Friday cutoff)
+  const reEntryTs = closedTs + 1080; // 10:00 AM ET (etTotalMinutes = 600 < 605 opening-drive cutoff)
   const confirmedGate = evaluateLeg2StructuralGate({
     direction: "CALL",
-    etMins: 665,
+    etMins: 600,
     nowTsSec: reEntryTs,
     spotPrice: 726.1,
     prevSpotPrice: 725.6,
@@ -1205,9 +1248,10 @@ test("2026-11-27 SPY 728C: -2.44% ratchet scratch unlocks same-direction CALL co
       prevSpotPrice: 725.6,
       callWall: 730,
       putWall: 725,
-      zeroGamma: 730.1,
+      zeroGamma: 725.0,
       zeroDteCallWall: 730,
       zeroDtePutWall: 725,
+      hasLiveStructuralWalls: true,
       priorClose: 723.5,
       premarketFlowVwap: 724.0,
       divergence5m: "NO",
@@ -1218,7 +1262,7 @@ test("2026-11-27 SPY 728C: -2.44% ratchet scratch unlocks same-direction CALL co
     latest5mCandle: candle,
     divergence5m: "NO",
     divergence30m: "BULL",
-    etTotalMinutes: 665,
+    etTotalMinutes: 600,
     nowTs: reEntryTs,
     sessionDate: "2026-11-27",
     isPhase2ReclaimWindow: true,

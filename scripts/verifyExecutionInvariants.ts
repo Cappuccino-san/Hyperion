@@ -56,7 +56,7 @@ import {
 } from "../lib/persistenceStore";
 import { getSessionBoundsEt } from "../lib/gaiaSessionGuards";
 
-function resolveRegularFullTradingDate(startIso: string = getTodayEt()): string {
+function resolveRegularFullTradingDate(startIso = "2026-11-23"): string {
   const [y, m, d] = startIso.split("-").map(Number);
   const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1, 12, 0, 0));
   for (let i = 0; i < 14; i++) {
@@ -65,7 +65,7 @@ function resolveRegularFullTradingDate(startIso: string = getTodayEt()): string 
     if (b.isTradingDay && !b.isEarlyClose) return iso;
     dt.setUTCDate(dt.getUTCDate() - 1);
   }
-  return "2026-11-25";
+  return "2026-11-23";
 }
 
 let totalTests = 0;
@@ -189,7 +189,7 @@ async function runTestSuite() {
   // ===========================================================================
   console.log("\n2. Verifying Real-Time NBBO Execution (Crossing the Spread / No Mid-Price Fills)...");
 
-  const regularHoursTime = new Date("2026-10-22T10:15:00-04:00");
+  const regularHoursTime = new Date("2026-10-22T09:50:00-04:00");
   const testNbbo = createMockNbbo({ bid: 0.62, ask: 0.65 });
 
   // Sub-test 2.1: BUY order crosses the Ask (Fill Price >= Ask)
@@ -423,13 +423,26 @@ async function runTestSuite() {
   // ===========================================================================
   console.log("\n5. Verifying 0DTE Wall Strike Alignment Invariants for BTO Put Triggers...");
 
+function resolveNextNyseTradingDate(fromIso: string): string {
+  const [y, m, d] = fromIso.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1, 12, 0, 0));
+  for (let i = 0; i < 14; i++) {
+    dt.setUTCDate(dt.getUTCDate() + 1);
+    const iso = dt.toISOString().slice(0, 10);
+    if (getSessionBoundsEt(iso).isTradingDay) return iso;
+  }
+  return fromIso;
+}
+
   // Mock chain: 0DTE Put Wall at 760, Call Wall at 770, spot at 762 (within min($3.50, 0.45%) OTM + absDelta >= 0.25)
+  // 1A: Live routing strictly requires 1-2 trading-day DTE single-legs (0DTE rejected)
   const activeExpDate = resolveRegularFullTradingDate();
+  const active1DteExpDate = resolveNextNyseTradingDate(activeExpDate);
   const mockPuts: NormalizedOptionContract[] = [
     {
       symbol: "SPY261023P00750000",
       strike: 750,
-      expiration: activeExpDate,
+      expiration: active1DteExpDate,
       optionType: "P",
       bid: 0.16,
       ask: 0.18,
@@ -445,7 +458,7 @@ async function runTestSuite() {
     {
       symbol: "SPY261023P00755000",
       strike: 755,
-      expiration: activeExpDate,
+      expiration: active1DteExpDate,
       optionType: "P",
       bid: 0.48,
       ask: 0.49,
@@ -461,7 +474,7 @@ async function runTestSuite() {
     {
       symbol: "SPY261023P00759000",
       strike: 759,
-      expiration: activeExpDate,
+      expiration: active1DteExpDate,
       optionType: "P",
       bid: 0.86,
       ask: 0.88,
@@ -471,13 +484,13 @@ async function runTestSuite() {
       delta: -0.37,
       gamma: 0.04,
       vega: 0.15,
-      iv: 0.17,
+      iv: 0.14,
       percentChange: 0,
     },
     {
       symbol: "SPY261023P00760000",
       strike: 760,
-      expiration: activeExpDate,
+      expiration: active1DteExpDate,
       optionType: "P",
       bid: 1.33,
       ask: 1.35, // > $1.00 so budget rejected
@@ -1419,8 +1432,8 @@ async function runTestSuite() {
       },
     });
     assert(
-      leg2Res.activePosition?.contractType === "CALL",
-      `10D-TwoRegime: Winning Leg-1 PUT must permit gated opposite Leg-2 CALL after >= 30m cooldown (got ${leg2Res.activePosition?.contractType ?? "none"})`
+      leg2Res.activePosition === null,
+      `10D-TwoRegime: Stage 3 prohibits opposite-direction Leg-2 CALL flip after Leg-1 PUT (got ${leg2Res.activePosition?.contractType ?? "none"})`
     );
   } finally {
     saveTradeStore(storeBackup10D);
@@ -1550,7 +1563,7 @@ async function runTestSuite() {
     });
     assert(sameDirRes.activePosition === null, "10E.2: Same-direction Leg-2 CALL strictly blocked after Leg-1 CALL (<= 1/direction)");
 
-    // 10E.3: 11:30 AM Call Wall 506.5 Rejection -> opens opposite Leg-2 PUT
+    // 10E.3: Stage 3 blocks opposite-direction Leg-2 PUT flip after Leg-1 CALL; verify block, then seed open PUT to test <10m hold & reversal exits
     const leg2Time = makeEtDateOn(sessionDate10E, 11, 30);
     const leg2Ts = Math.floor(leg2Time.getTime() / 1000);
     const leg2PutOpenRes = await evaluateTradeSignals({
@@ -1567,7 +1580,34 @@ async function runTestSuite() {
       nowEt: leg2Time,
       latest5mCandle: { open: 506.0, high: 506.4, low: 505.0, close: 505.2, sma34: 505.7, flowSnapshot: makeFlow(leg2Ts, 505.2, 505.5, 0.38, 0.30, -2.1, -0.22, -0.18) },
     });
-    assert(leg2PutOpenRes.activePosition?.contractType === "PUT", `10E.3: 11:30 AM Call Wall rejection opens opposite Leg-2 PUT (got ${leg2PutOpenRes.activePosition?.contractType ?? "none"})`);
+    assert(leg2PutOpenRes.activePosition === null, `10E.3: Stage 3 blocks opposite-direction Leg-2 PUT flip after Leg-1 CALL`);
+
+    // Seed active PUT position for 10E.4-10E.6 hold & reversal exit invariant checks
+    const seeded10E = loadTradeStore();
+    seeded10E.activePositions["QQQ"] = {
+      id: "qqq-leg2-seeded-10e",
+      ticker: "QQQ",
+      contractType: "PUT",
+      contractLabel: "QQQ 20991231 505P",
+      strike: 505,
+      expiration: "2099-12-31",
+      setupName: "Gaia Advection Breakdown [BTO PUT]",
+      status: "OPEN",
+      btoSpotPrice: 505.2,
+      btoOptionMid: 0.78,
+      optionBid: 0.76,
+      optionAsk: 0.78,
+      contractsQty: 1,
+      remainingQty: 1,
+      totalOutlay: 78,
+      target1Spot: 502.0,
+      target2Spot: 499.0,
+      stopLossSpot: 506.5,
+      openedAt: "11:30 AM",
+      openedTs: leg2Ts,
+      initialRisk: 1.3,
+    };
+    saveTradeStore(seeded10E);
 
     // 10E.4: +5m (<10m hold): +$0.78 adverse move with bullish flux must NOT reversal-exit (keep option above -20% floor)
     const hold5mChain: NormalizedOptionContract[] = [
@@ -1731,8 +1771,8 @@ async function runTestSuite() {
       latest5mCandle: { open: 495.2, high: 496.0, low: 494.9, close: 495.8, sma34: 495.4, flowSnapshot: makeFlow(exit950Ts + 2400, 495.8, 495.5, 0.58, 0.68, 2.1, 0.22, 0.15) },
     });
     assert(
-      leg2At1030.activePosition?.contractType === "CALL",
-      `10F.2: Leg-2 admitted at exact 10:30 AM ET (etMins 630, got ${leg2At1030.activePosition?.contractType ?? "none"})`
+      leg2At1030.activePosition === null,
+      `10F.2: Stage 3 prohibits opposite-direction Leg-2 CALL flip after Leg-1 PUT even at 10:30 AM ET`
     );
   } finally {
     saveTradeStore(storeBackup10E);
@@ -1833,6 +1873,7 @@ async function runTestSuite() {
     target2Spot: 504,
     stopLossSpot: 499,
     contracts: expiredOnlyChain,
+    nowEt: new Date("2026-11-23T15:30:00Z"),
   });
   assert(
     expiredPick === null,
@@ -2026,9 +2067,9 @@ async function runTestSuite() {
   assert(nvdaShockIv >= 0.085 && nvdaShockIv <= 0.85, `12A.5: Extreme IV bounded <= 85% ceiling (got ${(nvdaShockIv * 100).toFixed(1)}%)`);
   assert(nvdaOpenRefIv >= 0.40 && nvdaOpenRefIv <= 0.56, `12A.6: NVDA opening bar honors referenceChainIv=48% (got ${(nvdaOpenRefIv * 100).toFixed(1)}%)`);
 
-  // 12B: selectSmallAccountContract across SPY ($750), QQQ ($510), IWM ($220), NVDA ($140 @ 48% IV)
+  // 12B: selectSmallAccountContract across SPY ($750), QQQ ($510), IWM ($220), NVDA ($140 @ 48% IV) with 1A 1-trading-day expiration (Fri 2026-11-13 -> Mon 2026-11-16)
   const mtMorningEt = new Date("2026-11-13T10:15:00-05:00");
-  const mtExp = "2026-11-13";
+  const mtExp = "2026-11-16";
   const mtContracts: Array<{
     ticker: string;
     type: "CALL" | "PUT";
@@ -2049,18 +2090,18 @@ async function runTestSuite() {
         { symbol: "SPY261113C00752000", strike: 752, expiration: mtExp, optionType: "C", bid: 0.77, ask: 0.80, last: 0.79, volume: 9000, openInterest: 8000, iv: 0.16, delta: 0.22, gamma: 0.04, vega: 0.07, percentChange: 0 },
       ],
       fullChain: [
-        { symbol: "SPY261113C00750000", strike: 750, expiration: mtExp, optionType: "C", bid: 1.80, ask: 1.85, last: 1.82, volume: 12000, openInterest: 10000, iv: 0.16, delta: 0.52, gamma: 0.05, vega: 0.08, percentChange: 0 },
-        { symbol: "SPY261113C00753000", strike: 753, expiration: mtExp, optionType: "C", bid: 0.75, ask: 0.78, last: 0.77, volume: 15000, openInterest: 11000, iv: 0.16, delta: 0.37, gamma: 0.04, vega: 0.07, percentChange: 0 },
+        { symbol: "SPY261113C00750000", strike: 750, expiration: mtExp, optionType: "C", bid: 1.80, ask: 1.85, last: 1.82, volume: 12000, openInterest: 10000, iv: 0.14, delta: 0.52, gamma: 0.05, vega: 0.08, percentChange: 0 },
+        { symbol: "SPY261113C00753000", strike: 753, expiration: mtExp, optionType: "C", bid: 0.75, ask: 0.78, last: 0.77, volume: 15000, openInterest: 11000, iv: 0.14, delta: 0.37, gamma: 0.04, vega: 0.07, percentChange: 0 },
       ],
     },
     {
       ticker: "QQQ", type: "CALL", spot: 510, t1: 512, t2: 514, sl: 508.8, cw: 514, pw: 507, expectedStrike: 512,
       rejectedOnlyChain: [
-        { symbol: "QQQ261113C00513000", strike: 513, expiration: mtExp, optionType: "C", bid: 0.51, ask: 0.54, last: 0.52, volume: 8000, openInterest: 7000, iv: 0.20, delta: 0.28, gamma: 0.04, vega: 0.05, percentChange: 0 },
+        { symbol: "QQQ261113C00513000", strike: 513, expiration: mtExp, optionType: "C", bid: 0.51, ask: 0.54, last: 0.52, volume: 8000, openInterest: 7000, iv: 0.14, delta: 0.28, gamma: 0.04, vega: 0.05, percentChange: 0 },
       ],
       fullChain: [
-        { symbol: "QQQ261113C00510000", strike: 510, expiration: mtExp, optionType: "C", bid: 1.38, ask: 1.42, last: 1.40, volume: 11000, openInterest: 9000, iv: 0.20, delta: 0.51, gamma: 0.06, vega: 0.06, percentChange: 0 },
-        { symbol: "QQQ261113C00512000", strike: 512, expiration: mtExp, optionType: "C", bid: 0.73, ask: 0.76, last: 0.75, volume: 14000, openInterest: 10000, iv: 0.20, delta: 0.38, gamma: 0.05, vega: 0.05, percentChange: 0 },
+        { symbol: "QQQ261113C00510000", strike: 510, expiration: mtExp, optionType: "C", bid: 1.38, ask: 1.42, last: 1.40, volume: 11000, openInterest: 9000, iv: 0.14, delta: 0.51, gamma: 0.06, vega: 0.06, percentChange: 0 },
+        { symbol: "QQQ261113C00512000", strike: 512, expiration: mtExp, optionType: "C", bid: 0.73, ask: 0.76, last: 0.75, volume: 14000, openInterest: 10000, iv: 0.14, delta: 0.38, gamma: 0.05, vega: 0.05, percentChange: 0 },
       ],
     },
     {
@@ -2117,16 +2158,17 @@ async function runTestSuite() {
     }
   }
 
-  // Afternoon NVDA 48% IV fallback: 3-DTE over $1.00 rejected -> selects qualifying sub-$1.00 0-DTE 140.5C
+  // Afternoon NVDA 48% IV (1A): rejects >$1 1-trading-day (Mon 2026-11-16) and rejects same-day 0DTE, selects sub-$1.00 2-trading-day (Tue 2026-11-17) 140.5C
   const nvdaAfternoonPick = await selectSmallAccountContract({
     ticker: "NVDA", contractType: "CALL", spotPrice: 140, target1Spot: 141.1, target2Spot: 142, stopLossSpot: 139.4,
     contracts: [
       { symbol: "NVDA261116C00140500", strike: 140.5, expiration: "2026-11-16", optionType: "C", bid: 2.30, ask: 2.35, last: 2.32, volume: 12000, openInterest: 9000, iv: 0.48, delta: 0.46, gamma: 0.08, vega: 0.09, percentChange: 0 },
       { symbol: "NVDA261113C00140500", strike: 140.5, expiration: "2026-11-13", optionType: "C", bid: 0.72, ask: 0.75, last: 0.74, volume: 18500, openInterest: 14200, iv: 0.48, delta: 0.41, gamma: 0.14, vega: 0.04, percentChange: 0 },
+      { symbol: "NVDA261117C00140500", strike: 140.5, expiration: "2026-11-17", optionType: "C", bid: 0.72, ask: 0.75, last: 0.74, volume: 18500, openInterest: 14200, iv: 0.48, delta: 0.41, gamma: 0.14, vega: 0.04, percentChange: 0 },
     ],
     nowEt: new Date("2026-11-13T11:35:00-05:00"), zeroDteCallWall: 142, zeroDtePutWall: 138,
   });
-  assert(nvdaAfternoonPick?.strike === 140.5 && (nvdaAfternoonPick?.totalOutlay ?? 999) <= 100, "12B.NVDA.PM: Rejects >$1 3-DTE and selects sub-$1.00 140.5C");
+  assert(nvdaAfternoonPick?.strike === 140.5 && nvdaAfternoonPick?.expiration === "2026-11-17" && (nvdaAfternoonPick?.totalOutlay ?? 999) <= 100, "12B.NVDA.PM: Rejects >$1 1DTE & same-day 0DTE, selects sub-$1.00 2-trading-day 140.5C");
 
   // ===========================================================================
   // TEST SECTION 13: MULTI-TICKER DYNAMIC ATR/% GATES IN evaluateTradeSignals
@@ -2140,7 +2182,7 @@ async function runTestSuite() {
       const etHh = Number(new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "2-digit", hourCycle: "h23" }).format(new Date(utcGuess)));
       return new Date(utcGuess - (etHh - hh) * 3600_000);
     };
-    const mtEvalTime = makeEtDateMt(11, 30);
+    const mtEvalTime = makeEtDateMt(10, 0);
     const mtEvalTs = Math.floor(mtEvalTime.getTime() / 1000);
     const makeMtFlow = (spot: number, vwap: number, sigma: number, chi: number, impChi: number, pe: number, flux: number, dFlux6: number) => ({
       timestamp: mtEvalTs, spot, flowVwap: vwap, ceilingShareChi: chi, impulseChi: impChi, pecletNumber: pe, impulsePeclet: pe,
@@ -2149,12 +2191,12 @@ async function runTestSuite() {
       upper1Sigma: vwap + sigma, lower1Sigma: vwap - sigma, upper2Sigma: vwap + 2 * sigma, lower2Sigma: vwap - 2 * sigma,
       sigma, variance: sigma * sigma, cumGammaWeight: 100, totalWeight: 100, signedGammaAcceleration: 0, count: 10, bandSignal: null,
     });
-    const mtExpLive = `${mtDate.slice(0, 4)}-${mtDate.slice(5, 7)}-${mtDate.slice(8, 10)}`;
+    const mtExpLive = resolveNextNyseTradingDate(mtDate);
 
     // 13A: IWM ($220) with $1.15 room to Call Wall (< $1.25/$1.50 SPY constants) triggers BTO CALL
     saveTradeStore({ date: mtDate, activePositions: {}, closedPositions: [], alerts: [], prevSpotPrices: { IWM: 219.5 } });
     const iwmTriggerRes = await evaluateTradeSignals({
-      ticker: "IWM", spotPrice: 220.0, prevSpotPrice: 219.6, callWall: 221.15, putWall: 219.10, zeroGamma: 220.60,
+      ticker: "IWM", spotPrice: 220.0, prevSpotPrice: 219.6, callWall: 221.15, putWall: 219.10, zeroGamma: 219.50, hasLiveStructuralWalls: true,
       priorClose: 219.5, premarketFlowVwap: 219.75, divergence5m: "BULL", nowEt: mtEvalTime, isHistoricalBackfill: true,
       contracts: [{ symbol: "IWM_220_5C", strike: 220.5, expiration: mtExpLive, optionType: "C", bid: 0.48, ask: 0.50, last: 0.49, volume: 12000, openInterest: 9000, iv: 0.24, delta: 0.38, gamma: 0.10, vega: 0.04, theta: -0.20, percentChange: 0 }],
       latest5mCandle: { open: 219.65, high: 220.08, low: 219.12, prevLow: 219.12, close: 220.0, sma34: 219.80, timestamp: mtEvalTs, flowSnapshot: { ...makeMtFlow(220.0, 219.75, 0.55, 0.62, 0.68, 1.3, 0.16, 0.16), atr5m: 0.45 } },
@@ -2167,7 +2209,7 @@ async function runTestSuite() {
     ];
     saveTradeStore({ date: mtDate, activePositions: {}, closedPositions: [], alerts: [], prevSpotPrices: { NVDA: 139.6 } });
     const nvdaTriggerRes = await evaluateTradeSignals({
-      ticker: "NVDA", spotPrice: 140.0, prevSpotPrice: 139.6, callWall: 140.95, putWall: 139.20, zeroGamma: 140.50,
+      ticker: "NVDA", spotPrice: 140.0, prevSpotPrice: 139.6, callWall: 140.95, putWall: 139.20, zeroGamma: 139.50, hasLiveStructuralWalls: true,
       priorClose: 139.6, premarketFlowVwap: 139.80, divergence5m: "BULL", nowEt: mtEvalTime, isHistoricalBackfill: true,
       contracts: nvdaChainLive,
       latest5mCandle: { open: 139.65, high: 140.05, low: 139.18, prevLow: 139.18, close: 140.0, sma34: 139.80, timestamp: mtEvalTs, flowSnapshot: { ...makeMtFlow(140.0, 139.80, 0.45, 0.64, 0.70, 1.4, 0.18, 0.18), atr5m: 0.40 } },
@@ -2257,14 +2299,14 @@ async function runTestSuite() {
     assert(syncLockedRes.dispatchedCount === 0 && postLockedRes.status === 200, "14B.1: syncGaiaTickerSignalsToDiscord & POST /api/signals block NVDA dispatch while SPY is active");
     assert(Object.keys(storeAfter14B.activePositions).length === 1 && storeAfter14B.activePositions["SPY"]?.id === spyOpenPos.id, "14B.2: NVDA sync (even STAND_ASIDE) never mutates or purges active SPY slot");
 
-    // 14C: Closing SPY unlocks NVDA; active NVDA then blocks IWM & SPY
+    // 14C: Closing SPY unlocks NVDA (same-direction CALL continuation >= +10%); active NVDA then blocks IWM & SPY
     saveTradeStore({
       date: mtDate, activePositions: {},
-      closedPositions: [{ ...spyOpenPos, status: "CLOSED", remainingQty: 0, closedAt: "10:45 AM", closedTs: mtEvalTs - 2700, closedSpotPrice: 750.2, exitReason: "TARGET 1 HIT" }],
-      alerts: [], prevSpotPrices: { SPY: 750.2, NVDA: 139.6 },
+      closedPositions: [{ ...spyOpenPos, contractType: "CALL", status: "CLOSED", remainingQty: 0, closedAt: "10:45 AM", closedTs: mtEvalTs - 2700, closedSpotPrice: 753.2, pnlOptionPct: 22, exitReason: "TARGET 1 HIT" }],
+      alerts: [], prevSpotPrices: { SPY: 753.2, NVDA: 139.6 },
     });
     const nvdaAfterSpyClose = await evaluateTradeSignals({
-      ticker: "NVDA", spotPrice: 140.0, prevSpotPrice: 139.6, callWall: 140.95, putWall: 139.20, zeroGamma: 140.50,
+      ticker: "NVDA", spotPrice: 140.0, prevSpotPrice: 139.6, callWall: 140.95, putWall: 139.20, zeroGamma: 139.50, hasLiveStructuralWalls: true,
       priorClose: 139.6, premarketFlowVwap: 139.80, divergence5m: "BULL", nowEt: mtEvalTime, isHistoricalBackfill: true,
       contracts: nvdaChainLive,
       latest5mCandle: { open: 139.65, high: 140.05, low: 139.18, prevLow: 139.18, close: 140.0, sma34: 139.80, timestamp: mtEvalTs, flowSnapshot: { ...makeMtFlow(140.0, 139.80, 0.45, 0.64, 0.70, 1.4, 0.18, 0.18), atr5m: 0.40 } },
@@ -2328,13 +2370,13 @@ async function runTestSuite() {
     target2Spot: 760.0,
     stopLossSpot: 753.5,
     contracts: [
-      { symbol: "SPY261113C00757000", strike: 757, expiration: "2026-11-13", optionType: "C", bid: 0.72, ask: 0.75, last: 0.74, volume: 12000, openInterest: 9000, iv: 0.16, delta: 0.24, gamma: 0.04, vega: 0.06, percentChange: 0 },
+      { symbol: "SPY261116C00757000", strike: 757, expiration: "2026-11-16", optionType: "C", bid: 0.72, ask: 0.75, last: 0.74, volume: 12000, openInterest: 9000, iv: 0.14, delta: 0.24, gamma: 0.04, vega: 0.06, percentChange: 0 },
     ],
-    nowEt: new Date("2026-11-13T12:15:00-05:00"),
+    nowEt: new Date("2026-11-13T11:15:00-05:00"),
     regime: "NEG_GAMMA_TREND",
     absImpulsePeclet: 2.1,
   });
-  assert(negGamma24Admitted?.delta === 0.24, "15.0: NEG_GAMMA_TREND / |Pe|>=1.8 admits >= 0.24 delta contract regardless of RTH hour");
+  assert(negGamma24Admitted?.delta === 0.24, "15.0: NEG_GAMMA_TREND / |Pe|>=1.8 admits >= 0.24 delta 1-2DTE contract regardless of RTH hour");
 
   const sub35Rejected = await selectSmallAccountContract({
     ticker: "SPY",
@@ -2358,8 +2400,8 @@ async function runTestSuite() {
   const earlyStallHold = evaluateOptionRiskStop({ entryPrice: 0.80, currentPrice: 0.60, peakPnlPct: 12, heldMinutes: 20 });
   assert(!earlyStallHold.triggered && !earlyStallHold.stallTightened, "15.3a: 20m / -25% (< 25m) does not trigger premature failed-impulse exit");
 
-  const stallStopEval = evaluateOptionRiskStop({ entryPrice: 0.80, currentPrice: 0.68, peakPnlPct: 12, heldMinutes: 25 });
-  assert(stallStopEval.triggered && stallStopEval.stallTightened && stallStopEval.activeStopLossPct === 15 && stallStopEval.reason === "OPTION_STALL_STOP_25", "15.3b: 25-minute -15% failed-impulse exit triggers when peak < +20%");
+  const stallStopEval = evaluateOptionRiskStop({ entryPrice: 0.80, currentPrice: 0.68, peakPnlPct: 12, heldMinutes: 30, spotMfeAtr: 0.3, closedAcrossFlowVwap: true });
+  assert(stallStopEval.triggered && stallStopEval.stallTightened && stallStopEval.reason === "OPTION_STALL_STOP_30", "15.3b: 30-minute spot-invalidation stall exit triggers when spotMfeAtr < 0.5 and closed across flowVwap");
 
   const storeBackup15 = loadTradeStore();
   try {

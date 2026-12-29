@@ -22,6 +22,24 @@ export const LEG1_MIN_EXPECTANCY_R = 0.35;
 export const LEG2_MIN_EXPECTANCY_R = 0.65;
 export const LEG2_MIN_ABS_PECLET = 2.0;
 export const LEG2_POST_LOSS_MIN_ABS_PECLET = 2.2;
+/** 5A Safe Empirical Bayes prior strength (raised from 5 -> 15 to prevent small-sample overfit) */
+export const DEFAULT_PRIOR_STRENGTH_M = 15;
+/** 5A Minimum real non-backfill trades required before a regime/setup bucket unlocks from neutral (0.50 WR, 0.00R) */
+export const MIN_BUCKET_SAMPLES = 15;
+
+export function getNeutralDefaultAlphaPriors(): AlphaPriorsState {
+  const base = cloneDefaultAlphaPriors();
+  return {
+    ...base,
+    priorStrengthM: DEFAULT_PRIOR_STRENGTH_M,
+    baselineWinRate: 0.5,
+    baselineExpectancyR: 0.0,
+    featureWeights: {
+      ...base.featureWeights,
+      mtfDivergence: 0,
+    },
+  };
+}
 
 export interface OpeningHorizonAlignmentInput {
   etMins: number;
@@ -83,32 +101,9 @@ export function evaluateOpeningHorizonAlignment(
     }
   }
 
-  if (Array.isArray(bookCenterHistory)) {
-    const valid = bookCenterHistory.filter((v) => typeof v === "number" && Number.isFinite(v) && v > 0);
-    if (valid.length < 3) {
-      return {
-        allowed: false,
-        deferredUntil1000: true,
-        reason: `DEFERRED_PRE_1000_BOOK_CENTER_SLOPE: need 3 bars of Book Center history (got ${valid.length})`,
-      };
-    }
-    const recent3 = valid.slice(-3);
-    const slope3 = recent3[2] - recent3[0];
-    if (isCall && slope3 <= 0) {
-      return {
-        allowed: false,
-        deferredUntil1000: true,
-        reason: `DEFERRED_PRE_1000_BOOK_CENTER_SLOPE: Book Center 3-bar slope (${slope3.toFixed(3)}) <= 0 for CALL`,
-      };
-    }
-    if (!isCall && slope3 >= 0) {
-      return {
-        allowed: false,
-        deferredUntil1000: true,
-        reason: `DEFERRED_PRE_1000_BOOK_CENTER_SLOPE: Book Center 3-bar slope (${slope3.toFixed(3)}) >= 0 for PUT`,
-      };
-    }
-  }
+  // Pre-10:00 Book Center 3-bar slope kill switch removed (8A):
+  // 09:35-09:44 ET entries are admitted whenever SMA34 + FlowVWAP align.
+  void bookCenterHistory;
 
   return { allowed: true, deferredUntil1000: false, reason: null };
 }
@@ -167,237 +162,90 @@ export function evaluateLeg2StructuralGate(
     etMins,
     nowTsSec,
     spotPrice,
-    prevSpotPrice,
     zeroGamma,
     flowVwap,
     sma34,
     leg1Trade,
-    testedPutWallOrMinus1Sigma,
-    testedCallWallOrPlus1Sigma,
-    has5mBullDiv,
-    has5mBearDiv,
-    impulseChi,
-    deltaChi6Bar,
-    impulsePeclet,
     ceilingShareChi,
     netFluxJ,
-    calibratedExpectancyR,
   } = input;
 
   const sessionDateEt = new Date(nowTsSec * 1000).toLocaleDateString("en-CA", {
     timeZone: "America/New_York",
   });
   const { entryCutoffMins } = getSessionBoundsEt(sessionDateEt);
-  const leg1PnlPre =
-    typeof leg1Trade.realizedPnl === "number" && Number.isFinite(leg1Trade.realizedPnl)
-      ? leg1Trade.realizedPnl
-      : typeof leg1Trade.pnlOptionPct === "number" && Number.isFinite(leg1Trade.pnlOptionPct)
-        ? leg1Trade.pnlOptionPct
-        : 0;
-  const isRatchetShakeout =
-    leg1PnlPre >= -5 &&
-    leg1PnlPre < 25 &&
-    /RATCHET|BREAKEVEN/i.test(leg1Trade.exitReason || "");
-
-  if (direction === leg1Trade.contractType) {
-    const shakeoutCutoff = Math.min(840, entryCutoffMins);
-    const shakeoutCooldownOk =
-      typeof leg1Trade.closedTs === "number" && nowTsSec - leg1Trade.closedTs >= 900;
-    const isCallDir = direction === "CALL";
-    const hasVwap = typeof flowVwap === "number" && flowVwap > 0;
-    const hasSma = typeof sma34 === "number" && sma34 > 0;
-    const effChi =
-      typeof ceilingShareChi === "number" && Number.isFinite(ceilingShareChi)
-        ? ceilingShareChi
-        : impulseChi;
-    const strongAdvectionOverridesZg = isCallDir
-      ? effChi >= 0.65 &&
-        impulseChi >= 0.65 &&
-        impulsePeclet >= 1.8 &&
-        (netFluxJ === undefined || netFluxJ > 0)
-      : effChi <= 0.35 &&
-        impulseChi <= 0.35 &&
-        impulsePeclet <= -1.8 &&
-        (netFluxJ === undefined || netFluxJ < 0);
-    const continuationConfirmed = isCallDir
-      ? hasVwap &&
-        spotPrice > flowVwap &&
-        hasSma &&
-        spotPrice > sma34 &&
-        (zeroGamma <= 0 || spotPrice > zeroGamma || strongAdvectionOverridesZg) &&
-        impulseChi >= 0.55 &&
-        impulsePeclet >= 1.0
-      : hasVwap &&
-        spotPrice < flowVwap &&
-        hasSma &&
-        spotPrice < sma34 &&
-        (zeroGamma <= 0 || spotPrice < zeroGamma || strongAdvectionOverridesZg) &&
-        impulseChi <= 0.45 &&
-        impulsePeclet <= -1.0;
-
-    if (isRatchetShakeout && shakeoutCooldownOk && etMins <= shakeoutCutoff && continuationConfirmed) {
-      return {
-        allowed: true,
-        requiredMinExpectancyR: 0.40,
-        reason: null,
-      };
-    }
-    return {
-      allowed: false,
-      requiredMinExpectancyR: LEG2_MIN_EXPECTANCY_R,
-      reason: isRatchetShakeout
-        ? `LEG2_SHAKEOUT_RECOVERY_BLOCKED: cooldown=${shakeoutCooldownOk}, etMins=${etMins}, continuation=${continuationConfirmed}`
-        : `LEG2_SAME_DIRECTION_BLOCKED: Leg-1 was already ${leg1Trade.contractType}`,
-    };
-  }
-
-  if (etMins < 630 || etMins > entryCutoffMins) {
-    return {
-      allowed: false,
-      requiredMinExpectancyR: LEG2_MIN_EXPECTANCY_R,
-      reason: `LEG2_WINDOW_CLOSED: etMins=${etMins} outside [630, ${entryCutoffMins}]`,
-    };
-  }
-
-  if (typeof leg1Trade.closedTs !== "number" || nowTsSec - leg1Trade.closedTs < 1800) {
-    return {
-      allowed: false,
-      requiredMinExpectancyR: LEG2_MIN_EXPECTANCY_R,
-      reason: "LEG2_COOLDOWN_NOT_MET: < 30m elapsed since Leg-1 exit",
-    };
-  }
-
-  const isCall = direction === "CALL";
   const leg1Pnl =
     typeof leg1Trade.realizedPnl === "number" && Number.isFinite(leg1Trade.realizedPnl)
       ? leg1Trade.realizedPnl
       : typeof leg1Trade.pnlOptionPct === "number" && Number.isFinite(leg1Trade.pnlOptionPct)
         ? leg1Trade.pnlOptionPct
         : 0;
-  const leg1ClosedAsLoss = leg1Pnl < 0 && !isRatchetShakeout;
+  const leg1R = leg1Pnl / 45;
+  const isLeg1Profitable = leg1Pnl >= 10 || leg1R >= 0.25;
 
-  if (leg1ClosedAsLoss) {
-    const minCrossDist = Math.max(0.15, spotPrice * 0.0002);
-    const heldAcrossZeroGamma =
-      zeroGamma > 0 &&
-      (isCall
-        ? spotPrice >= zeroGamma + minCrossDist &&
-          (prevSpotPrice === undefined || prevSpotPrice >= zeroGamma)
-        : spotPrice <= zeroGamma - minCrossDist &&
-          (prevSpotPrice === undefined || prevSpotPrice <= zeroGamma));
-    const strongFlipPeclet = isCall
-      ? impulsePeclet >= LEG2_POST_LOSS_MIN_ABS_PECLET
-      : impulsePeclet <= -LEG2_POST_LOSS_MIN_ABS_PECLET;
-    const macroFluxConfirmed =
-      ceilingShareChi === undefined
-        ? true
-        : isCall
-          ? ceilingShareChi >= 0.58 && (netFluxJ === undefined || netFluxJ > 0) && deltaChi6Bar >= 0.06
-          : ceilingShareChi <= 0.42 && (netFluxJ === undefined || netFluxJ < 0) && deltaChi6Bar <= -0.06;
-
-    if (!heldAcrossZeroGamma || !strongFlipPeclet || !macroFluxConfirmed) {
-      return {
-        allowed: false,
-        requiredMinExpectancyR: LEG2_MIN_EXPECTANCY_R,
-        reason: `LEG2_ANTI_WHIPSAW_VETO: Leg-1 closed as loss (${leg1Pnl.toFixed(1)}%); requires clean Zero Gamma hold, macro Flux flip & |Pe| >= ${LEG2_POST_LOSS_MIN_ABS_PECLET}`,
-      };
-    }
-  }
-
-  const alignedPeclet = isCall
-    ? impulsePeclet >= LEG2_MIN_ABS_PECLET
-    : impulsePeclet <= -LEG2_MIN_ABS_PECLET;
-  if (!alignedPeclet) {
+  // Portfolio-wide rule: zero opposite-direction flips; Leg-2 is strictly profit-gated same-direction continuation.
+  if (direction !== leg1Trade.contractType) {
     return {
       allowed: false,
-      requiredMinExpectancyR: LEG2_MIN_EXPECTANCY_R,
-      reason: `LEG2_WEAK_PECLET: impulsePeclet=${impulsePeclet.toFixed(2)} misses ±${LEG2_MIN_ABS_PECLET}`,
+      requiredMinExpectancyR: 0,
+      reason: `LEG2_OPPOSITE_DIRECTION_BLOCKED: Leg-1 was ${leg1Trade.contractType}; opposite-direction flips disabled`,
     };
   }
 
-  if (isCall) {
-    const hasVwap = typeof flowVwap === "number" && flowVwap > 0;
-    const hasSma = typeof sma34 === "number" && sma34 > 0;
-    const reclaimed =
-      (hasVwap || hasSma) &&
-      (!hasVwap || spotPrice >= flowVwap) &&
-      (!hasSma || spotPrice >= sma34);
-    if (!testedPutWallOrMinus1Sigma) {
-      return {
-        allowed: false,
-        requiredMinExpectancyR: LEG2_MIN_EXPECTANCY_R,
-        reason: "LEG2_NO_PUT_WALL_OR_MINUS1S_SWEEP",
-      };
-    }
-    if (!has5mBullDiv) {
-      return {
-        allowed: false,
-        requiredMinExpectancyR: LEG2_MIN_EXPECTANCY_R,
-        reason: "LEG2_NO_5M_BULL_DIVERGENCE",
-      };
-    }
-    if (!reclaimed) {
-      return {
-        allowed: false,
-        requiredMinExpectancyR: LEG2_MIN_EXPECTANCY_R,
-        reason: "LEG2_NO_FLOW_VWAP_OR_SMA34_RECLAIM",
-      };
-    }
-    if (impulseChi < 0.65 || deltaChi6Bar < 0.04) {
-      return {
-        allowed: false,
-        requiredMinExpectancyR: LEG2_MIN_EXPECTANCY_R,
-        reason: `LEG2_FLUX_INFLECTION_WEAK: impulseChi=${impulseChi.toFixed(2)}, deltaChi6=${deltaChi6Bar.toFixed(3)}`,
-      };
-    }
-  } else {
-    const hasVwap = typeof flowVwap === "number" && flowVwap > 0;
-    const hasSma = typeof sma34 === "number" && sma34 > 0;
-    const lost =
-      (hasVwap || hasSma) &&
-      (!hasVwap || spotPrice <= flowVwap) &&
-      (!hasSma || spotPrice <= sma34);
-    if (!testedCallWallOrPlus1Sigma) {
-      return {
-        allowed: false,
-        requiredMinExpectancyR: LEG2_MIN_EXPECTANCY_R,
-        reason: "LEG2_NO_CALL_WALL_OR_PLUS1S_REJECTION",
-      };
-    }
-    if (!has5mBearDiv) {
-      return {
-        allowed: false,
-        requiredMinExpectancyR: LEG2_MIN_EXPECTANCY_R,
-        reason: "LEG2_NO_5M_BEAR_DIVERGENCE",
-      };
-    }
-    if (!lost) {
-      return {
-        allowed: false,
-        requiredMinExpectancyR: LEG2_MIN_EXPECTANCY_R,
-        reason: "LEG2_NO_FLOW_VWAP_OR_SMA34_LOSS",
-      };
-    }
-    if (impulseChi > 0.35 || deltaChi6Bar > -0.04) {
-      return {
-        allowed: false,
-        requiredMinExpectancyR: LEG2_MIN_EXPECTANCY_R,
-        reason: `LEG2_FLUX_INFLECTION_WEAK: impulseChi=${impulseChi.toFixed(2)}, deltaChi6=${deltaChi6Bar.toFixed(3)}`,
-      };
-    }
-  }
-
-  if (typeof calibratedExpectancyR === "number" && calibratedExpectancyR < LEG2_MIN_EXPECTANCY_R) {
+  if (!isLeg1Profitable) {
     return {
       allowed: false,
-      requiredMinExpectancyR: LEG2_MIN_EXPECTANCY_R,
-      reason: `LEG2_LOW_EXPECTANCY: +${calibratedExpectancyR.toFixed(2)}R < +${LEG2_MIN_EXPECTANCY_R.toFixed(2)}R`,
+      requiredMinExpectancyR: 0,
+      reason: `LEG2_LEG1_NOT_PROFITABLE: Leg-1 closed at ${leg1Pnl.toFixed(1)}% (< +10% / +0.25R)`,
+    };
+  }
+
+  if (etMins >= 720 || etMins > entryCutoffMins) {
+    return {
+      allowed: false,
+      requiredMinExpectancyR: 0,
+      reason: `LEG2_WINDOW_CLOSED: etMins=${etMins} >= 720 or > ${entryCutoffMins}`,
+    };
+  }
+
+  const cooldownOk =
+    typeof leg1Trade.closedTs === "number" && nowTsSec - leg1Trade.closedTs >= 900;
+  if (!cooldownOk) {
+    return {
+      allowed: false,
+      requiredMinExpectancyR: 0,
+      reason: "LEG2_COOLDOWN_NOT_MET: < 15m elapsed since Leg-1 exit",
+    };
+  }
+
+  const isCallDir = direction === "CALL";
+  const hasVwap = typeof flowVwap === "number" && flowVwap > 0;
+  const hasSma = typeof sma34 === "number" && sma34 > 0;
+  const effChi =
+    typeof ceilingShareChi === "number" && Number.isFinite(ceilingShareChi)
+      ? ceilingShareChi
+      : 0.5;
+  const trendAligned = isCallDir
+    ? (!hasVwap || spotPrice > flowVwap) &&
+      (!hasSma || spotPrice > sma34) &&
+      (zeroGamma <= 0 || spotPrice > zeroGamma || effChi >= 0.55) &&
+      (netFluxJ === undefined || netFluxJ >= 0)
+    : (!hasVwap || spotPrice < flowVwap) &&
+      (!hasSma || spotPrice < sma34) &&
+      (zeroGamma <= 0 || spotPrice < zeroGamma || effChi <= 0.45) &&
+      (netFluxJ === undefined || netFluxJ <= 0);
+
+  if (!trendAligned) {
+    return {
+      allowed: false,
+      requiredMinExpectancyR: 0,
+      reason: `LEG2_CONTINUATION_NOT_ALIGNED: spot ($${spotPrice.toFixed(2)}) not aligned with SMA34/FlowVWAP for ${direction}`,
     };
   }
 
   return {
     allowed: true,
-    requiredMinExpectancyR: LEG2_MIN_EXPECTANCY_R,
+    requiredMinExpectancyR: 0,
     reason: null,
   };
 }
@@ -415,6 +263,7 @@ export interface ClassifyMarketRegimeInput {
   directionHint?: "CALL" | "PUT";
   candleHigh?: number;
   candleLow?: number;
+  hasLiveStructuralWalls?: boolean;
 }
 
 export interface MarketRegimeClassification {
@@ -432,8 +281,10 @@ export interface MarketRegimeClassification {
 
 export interface EmpiricalSampleRecord {
   regime?: MarketRegimeId;
+  setupName?: string;
   won: boolean;
   rMultiple: number;
+  originBackfill?: boolean;
 }
 
 export interface ScoreSetupExpectancyInput {
@@ -592,60 +443,51 @@ export function classifyMarketRegime(
     netGex,
     flowSnapshot,
     directionHint,
+    hasLiveStructuralWalls = true,
   } = input;
 
   const safeSpot = Math.max(0.01, spotPrice);
+  const effCallWall = hasLiveStructuralWalls ? callWall : 0;
+  const effPutWall = hasLiveStructuralWalls ? putWall : 0;
+  const effZeroGamma = hasLiveStructuralWalls ? zeroGamma : 0;
   const hasTwoSidedWalls =
-    Number.isFinite(callWall) &&
-    Number.isFinite(putWall) &&
-    callWall > putWall &&
-    putWall > 0;
+    hasLiveStructuralWalls &&
+    Number.isFinite(effCallWall) &&
+    Number.isFinite(effPutWall) &&
+    effCallWall > effPutWall &&
+    effPutWall > 0;
   const wallCorridorPct = hasTwoSidedWalls
-    ? (callWall - putWall) / safeSpot
+    ? (effCallWall - effPutWall) / safeSpot
     : 0.01;
 
   let wallRoomPct = wallCorridorPct;
-  if (directionHint === "CALL" && callWall > safeSpot) {
-    wallRoomPct = (callWall - safeSpot) / safeSpot;
-  } else if (directionHint === "PUT" && putWall > 0 && putWall < safeSpot) {
-    wallRoomPct = (safeSpot - putWall) / safeSpot;
+  if (directionHint === "CALL" && effCallWall > safeSpot) {
+    wallRoomPct = (effCallWall - safeSpot) / safeSpot;
+  } else if (directionHint === "PUT" && effPutWall > 0 && effPutWall < safeSpot) {
+    wallRoomPct = (safeSpot - effPutWall) / safeSpot;
   }
 
-  const rawPe =
+  const effectivePeclet =
     typeof flowSnapshot?.pecletNumber === "number" && Number.isFinite(flowSnapshot.pecletNumber)
       ? flowSnapshot.pecletNumber
       : 0;
-  const hasImpPe =
-    typeof flowSnapshot?.impulsePeclet === "number" && Number.isFinite(flowSnapshot.impulsePeclet);
-  const impPe = hasImpPe ? (flowSnapshot!.impulsePeclet as number) : 0;
-  const effectivePeclet =
-    hasImpPe && Math.abs(rawPe) >= 24.5
-      ? impPe
-      : Math.abs(impPe) > Math.abs(rawPe)
-        ? impPe
-        : rawPe;
   const absPeclet = Math.abs(effectivePeclet);
 
   const chi = flowSnapshot?.ceilingShareChi ?? 0.5;
-  const impChi = flowSnapshot?.impulseChi ?? chi;
-  const dChi6 = flowSnapshot?.deltaChi6Bar ?? 0;
-  const dImpChi6 = flowSnapshot?.deltaImpulseChi6Bar ?? 0;
-  const dFlux6 = flowSnapshot?.deltaNetFlux6Bar ?? 0;
+  const netFlux = flowSnapshot?.netFluxJ ?? 0;
   const effectiveVwap =
     flowVwap && flowVwap > 0 ? flowVwap : flowSnapshot?.flowVwap ?? 0;
   const hasFlowTelemetry = Boolean(
-    flowSnapshot &&
-      (typeof flowSnapshot.pecletNumber === "number" ||
-        typeof flowSnapshot.impulsePeclet === "number")
+    flowSnapshot && typeof flowSnapshot.pecletNumber === "number"
   );
 
   const distanceToZeroGammaPct =
-    zeroGamma > 0 ? (safeSpot - zeroGamma) / safeSpot : 0;
+    effZeroGamma > 0 ? (safeSpot - effZeroGamma) / safeSpot : 0;
 
   const nearPutWall =
-    putWall > 0 && Math.abs(safeSpot - putWall) / safeSpot <= 0.005;
+    effPutWall > 0 && Math.abs(safeSpot - effPutWall) / safeSpot <= 0.005;
   const nearCallWall =
-    callWall > 0 && Math.abs(callWall - safeSpot) / safeSpot <= 0.005;
+    effCallWall > 0 && Math.abs(effCallWall - safeSpot) / safeSpot <= 0.005;
   const hasBandOrWallExtremity =
     flowSnapshot?.bandSignal === "LOWER_2S_BOUNCE" ||
     flowSnapshot?.bandSignal === "UPPER_2S_REJECT" ||
@@ -653,41 +495,47 @@ export function classifyMarketRegime(
     nearCallWall;
 
   const isPositiveGamma =
-    typeof netGex === "number" && Number.isFinite(netGex)
+    hasLiveStructuralWalls &&
+    (typeof netGex === "number" && Number.isFinite(netGex)
       ? netGex > 0
       : flowSnapshot?.gammaRegime === "POSITIVE_GAMMA" ||
-        (zeroGamma > 0 && safeSpot >= zeroGamma);
+        (effZeroGamma > 0 && safeSpot >= effZeroGamma));
 
   const isNegGammaState =
-    typeof netGex === "number" && Number.isFinite(netGex)
+    hasLiveStructuralWalls &&
+    (typeof netGex === "number" && Number.isFinite(netGex)
       ? netGex < 0
       : flowSnapshot?.gammaRegime === "NEGATIVE_GAMMA" ||
-        (zeroGamma > 0 && safeSpot < zeroGamma);
+        (effZeroGamma > 0 && safeSpot < effZeroGamma));
 
   const isZeroGammaBullFlip =
-    zeroGamma > 0 &&
-    safeSpot >= zeroGamma * 0.999 &&
+    hasLiveStructuralWalls &&
+    effZeroGamma > 0 &&
+    safeSpot >= effZeroGamma * 0.999 &&
     (effectiveVwap <= 0 || safeSpot >= effectiveVwap) &&
-    (dChi6 > 0 || dImpChi6 > 0 || dFlux6 > 0 || impChi >= 0.6);
+    (netFlux > 0 || chi >= 0.58);
 
   const isZeroGammaBearFlip =
-    zeroGamma > 0 &&
-    safeSpot <= zeroGamma * 1.001 &&
+    hasLiveStructuralWalls &&
+    effZeroGamma > 0 &&
+    safeSpot <= effZeroGamma * 1.001 &&
     (effectiveVwap <= 0 || safeSpot <= effectiveVwap) &&
-    (dChi6 < 0 || dImpChi6 < 0 || dFlux6 < 0 || impChi <= 0.4);
+    (netFlux < 0 || chi <= 0.42);
 
   const isNearWallSqueezeReclaim =
-    (nearPutWall && (dChi6 > 0 || dImpChi6 > 0 || dFlux6 > 0) && impChi >= 0.6) ||
-    (nearCallWall && (dChi6 < 0 || dImpChi6 < 0 || dFlux6 < 0) && impChi <= 0.4);
+    hasLiveStructuralWalls &&
+    ((nearPutWall && netFlux > 0 && chi >= 0.58) ||
+      (nearCallWall && netFlux < 0 && chi <= 0.42));
 
-  // 1. Compressed structural corridor (< 0.16%) -> Hard STAND_ASIDE (unless Neg-Gamma acceleration breakout)
+  // 1. Compressed structural corridor (< 0.16%) -> Hard STAND_ASIDE (only when live walls exist)
   const isCompressedCorridor =
-    (hasTwoSidedWalls && wallCorridorPct < 0.0016) ||
-    (Boolean(directionHint) &&
-      !(isNegGammaState && absPeclet >= 1.25) &&
-      absPeclet < 2.2 &&
-      ((directionHint === "CALL" && callWall > safeSpot && wallRoomPct < 0.0016) ||
-        (directionHint === "PUT" && putWall > 0 && putWall < safeSpot && wallRoomPct < 0.0016)));
+    hasLiveStructuralWalls &&
+    ((hasTwoSidedWalls && wallCorridorPct < 0.0016) ||
+      (Boolean(directionHint) &&
+        !(isNegGammaState && absPeclet >= 1.25) &&
+        absPeclet < 2.2 &&
+        ((directionHint === "CALL" && effCallWall > safeSpot && wallRoomPct < 0.0016) ||
+          (directionHint === "PUT" && effPutWall > 0 && effPutWall < safeSpot && wallRoomPct < 0.0016))));
 
   if (isCompressedCorridor) {
     return {
@@ -743,10 +591,11 @@ export function classifyMarketRegime(
     };
   }
 
-  // 3. ZERO_GAMMA_FLIP: Reclaiming Zero Gamma + Flow VWAP with 6-bar impulse (dealer re-hedging squeeze)
+  // 3. ZERO_GAMMA_FLIP: Reclaiming Zero Gamma + Flow VWAP (strictly requires live walls)
   if (
-    (nearZeroGammaZone && (isZeroGammaBullFlip || isZeroGammaBearFlip)) ||
-    isNearWallSqueezeReclaim
+    hasLiveStructuralWalls &&
+    ((nearZeroGammaZone && (isZeroGammaBullFlip || isZeroGammaBearFlip)) ||
+      isNearWallSqueezeReclaim)
   ) {
     return {
       regime: "ZERO_GAMMA_FLIP",
@@ -755,10 +604,10 @@ export function classifyMarketRegime(
       absPeclet: Number(absPeclet.toFixed(2)),
       effectivePeclet: Number(effectivePeclet.toFixed(2)),
       distanceToZeroGammaPct: Number((distanceToZeroGammaPct * 100).toFixed(3)),
-      favoredStrategies: ["Zero-Gamma Flip & Flux Reclaim", "Impulse Flux Reclaim"],
+      favoredStrategies: ["Zero-Gamma Flip & Flux Reclaim"],
       preferredDte: "0DTE",
       shouldStandAside: false,
-      reason: `Zero-Gamma / Boundary squeeze impulse (Δχ6=${(dImpChi6 || dChi6).toFixed(2)}, Pe=${effectivePeclet.toFixed(2)})`,
+      reason: `Zero-Gamma / Boundary squeeze (χ=${chi.toFixed(2)}, Pe=${effectivePeclet.toFixed(2)})`,
     };
   }
 
@@ -844,46 +693,37 @@ export function scoreSetupExpectancy(
     minExpectancyR = 0.35,
   } = input;
 
-  const priors = rawPriors ?? cloneDefaultAlphaPriors();
+  const priors = rawPriors ?? getNeutralDefaultAlphaPriors();
   const isCall = direction === "CALL";
   const risk = Math.max(0.01, Math.abs(spotPrice - stopLossSpot));
   const reward1 = Math.abs(target1Spot - spotPrice);
   const rrRatio = Number((reward1 / risk).toFixed(2));
 
-  // Feature 1: Boundary Flux Alignment (chi, netFluxJ, effectivePeclet, 6-bar impulse)
-  const chi = flowSnapshot?.ceilingShareChi ?? (isCall ? 0.56 : 0.44);
-  const impChi = flowSnapshot?.impulseChi ?? chi;
-  const rawFluxPe = flowSnapshot?.pecletNumber ?? (isCall ? 1.25 : -1.25);
-  const hasImpFluxPe =
-    typeof flowSnapshot?.impulsePeclet === "number" && Number.isFinite(flowSnapshot.impulsePeclet);
-  const pe =
-    hasImpFluxPe && Math.abs(rawFluxPe) >= 24.5
-      ? (flowSnapshot!.impulsePeclet as number)
-      : hasImpFluxPe && Math.abs(flowSnapshot!.impulsePeclet as number) > Math.abs(rawFluxPe)
-        ? (flowSnapshot!.impulsePeclet as number)
-        : rawFluxPe;
-  const flux = flowSnapshot?.netFluxJ ?? (isCall ? 0.12 : -0.12);
-  const dFlux6 = flowSnapshot?.deltaNetFlux6Bar ?? 0;
-
-  let fluxScore = 0.45;
-  const dChi6 = flowSnapshot?.deltaChi6Bar ?? 0;
-  const dImpChi6 = flowSnapshot?.deltaImpulseChi6Bar ?? 0;
-  if (isCall) {
-    if (chi >= 0.56 || impChi >= 0.6) fluxScore += 0.22;
-    if (flux > 0 || dFlux6 > 0) fluxScore += 0.18;
-    if (pe >= 1.2) fluxScore += 0.15;
-    else if (pe < -0.5 && dFlux6 <= 0) fluxScore -= 0.25;
-    if (chi <= 0.15 && dChi6 <= 0) fluxScore -= 0.40;
-    else if (chi <= 0.28 && dFlux6 <= 0 && dImpChi6 < 0.15) fluxScore -= 0.35;
-  } else {
-    if (chi <= 0.44 || impChi <= 0.4) fluxScore += 0.22;
-    if (flux < 0 || dFlux6 < 0) fluxScore += 0.18;
-    if (pe <= -1.2) fluxScore += 0.15;
-    else if (pe > 0.5 && dFlux6 >= 0) fluxScore -= 0.25;
-    if (chi >= 0.85 && dChi6 >= 0 && dFlux6 > 0) fluxScore -= 0.40;
-    else if (chi >= 0.72 && dFlux6 >= 0 && dImpChi6 > -0.15) fluxScore -= 0.35;
+  // Feature 1: Boundary Flux Alignment (chi, netFluxJ, pecletNumber — anti-predictive impulseChi/impulsePeclet/6-bar deltas purged)
+  // Null flowSnapshot returns neutral 0.50 (never fabricates fluxScore = 1.00).
+  let fluxScore = 0.50;
+  if (flowSnapshot) {
+    const chi = typeof flowSnapshot.ceilingShareChi === "number" ? flowSnapshot.ceilingShareChi : 0.5;
+    const pe = typeof flowSnapshot.pecletNumber === "number" ? flowSnapshot.pecletNumber : 0;
+    const flux = typeof flowSnapshot.netFluxJ === "number" ? flowSnapshot.netFluxJ : 0;
+    fluxScore = 0.45;
+    if (isCall) {
+      if (chi >= 0.56) fluxScore += 0.22;
+      if (flux > 0) fluxScore += 0.18;
+      if (pe >= 1.2) fluxScore += 0.15;
+      else if (pe < -0.5) fluxScore -= 0.25;
+      if (chi <= 0.15) fluxScore -= 0.40;
+      else if (chi <= 0.28) fluxScore -= 0.30;
+    } else {
+      if (chi <= 0.44) fluxScore += 0.22;
+      if (flux < 0) fluxScore += 0.18;
+      if (pe <= -1.2) fluxScore += 0.15;
+      else if (pe > 0.5) fluxScore -= 0.25;
+      if (chi >= 0.85) fluxScore -= 0.40;
+      else if (chi >= 0.72) fluxScore -= 0.30;
+    }
+    fluxScore = Math.max(0, Math.min(1, fluxScore));
   }
-  fluxScore = Math.max(0, Math.min(1, fluxScore));
 
   // Feature 2: Flow VWAP & Sigma Band Positioning
   const fvwap = flowSnapshot?.flowVwap ?? 0;
@@ -942,13 +782,10 @@ export function scoreSetupExpectancy(
     kingScore = isReversionTowardKing ? 0.92 : magnetPull ? 0.65 : 0.32;
   }
 
-  // Feature 5: Multi-Timeframe Divergence Confluence
-  const targetDiv = isCall ? "BULL" : "BEAR";
-  const oppDiv = isCall ? "BEAR" : "BULL";
-  let divScore = 0.58;
-  if (divergence5m === targetDiv && divergence30m === targetDiv) divScore = 0.98;
-  else if (divergence5m === targetDiv || divergence30m === targetDiv) divScore = 0.85;
-  else if (divergence5m === oppDiv || divergence30m === oppDiv) divScore = 0.2;
+  // Feature 5: Multi-Timeframe Divergence (8A: anti-predictive 5m RSI divergence zeroed out; neutral 0.55)
+  void divergence5m;
+  void divergence30m;
+  const divScore = 0.55;
 
   // Feature 6: Regime-Strategy Fit
   const setupLower = setupName.toLowerCase();
@@ -980,12 +817,13 @@ export function scoreSetupExpectancy(
   }
 
   const w = priors.featureWeights;
+  const effectiveMtfWeight = 0; // 8A: anti-predictive mtfDiv5m purged from composite weight
   const totalW =
     w.fluxAlignment +
     w.flowVwapBand +
     w.wallRoom +
     w.kingMagnet +
-    w.mtfDivergence +
+    effectiveMtfWeight +
     w.regimeFit;
 
   const compositeFeatureScore = Number(
@@ -994,40 +832,77 @@ export function scoreSetupExpectancy(
         w.flowVwapBand * bandScore +
         w.wallRoom * wallRoomScore +
         w.kingMagnet * kingScore +
-        w.mtfDivergence * divScore +
+        effectiveMtfWeight * divScore +
         w.regimeFit * regimeFitScore) /
       Math.max(0.01, totalW)
     ).toFixed(4)
   );
 
-  // Causal Empirical Bayes pooling from strictly prior sessions [D-10, D-1]
+  // 5A Causal Empirical Bayes pooling from strictly prior real (non-backfill) sessions [D-10, D-1]
+  // Every regime & setup bucket remains locked at neutral (0.50 WR, 0.00R) until N >= MIN_BUCKET_SAMPLES (15).
   let sampleWins = 0;
   let sampleTotal = 0;
   let sampleSumR = 0;
 
-  if (Array.isArray(priorSamples) && priorSamples.length > 0) {
-    const regimeMatching = priorSamples.filter((s) => s.regime === regimeClassification.regime);
-    const pool = regimeMatching.length >= 3 ? regimeMatching : priorSamples;
+  const realPriorSamples = Array.isArray(priorSamples)
+    ? priorSamples.filter((s) => s && s.originBackfill !== true)
+    : [];
+
+  if (realPriorSamples.length > 0) {
+    const regimeMatching = realPriorSamples.filter(
+      (s) => s.regime === regimeClassification.regime
+    );
+    const pool =
+      regimeMatching.length >= MIN_BUCKET_SAMPLES
+        ? regimeMatching
+        : realPriorSamples;
     sampleTotal = pool.length;
     for (const s of pool) {
       if (s.won) sampleWins++;
       sampleSumR += s.rMultiple;
     }
   } else {
+    const setupKey = setupName.trim();
+    const ss = setupKey ? priors.setupStats?.[setupKey] : undefined;
+    const setupN = ss ? ss.wins + ss.losses : 0;
     const rs = priors.regimeStats[regimeClassification.regime];
-    if (rs && rs.wins + rs.losses > 0) {
+    const regimeN = rs ? rs.wins + rs.losses : 0;
+
+    if (setupN >= MIN_BUCKET_SAMPLES && ss) {
+      sampleWins = ss.wins;
+      sampleTotal = setupN;
+      sampleSumR = ss.sumR;
+    } else if (regimeN > 0 && rs) {
       sampleWins = rs.wins;
-      sampleTotal = rs.wins + rs.losses;
+      sampleTotal = regimeN;
       sampleSumR = rs.sumR;
+    } else if (setupN > 0 && ss) {
+      sampleWins = ss.wins;
+      sampleTotal = setupN;
+      sampleSumR = ss.sumR;
     }
   }
 
-  const m = Math.max(5, priors.priorStrengthM || 5);
-  const rawW = sampleTotal > 0 ? sampleWins / sampleTotal : priors.baselineWinRate;
-  const rawE = sampleTotal > 0 ? sampleSumR / sampleTotal : priors.baselineExpectancyR;
+  const m = Math.max(DEFAULT_PRIOR_STRENGTH_M, priors.priorStrengthM || DEFAULT_PRIOR_STRENGTH_M);
+  const neutralBaselineWinRate = 0.5;
+  const neutralBaselineExpR = 0.0;
+  // Lock every regime & setup bucket at strictly neutral (0.50 WR, 0.00R) until N >= MIN_BUCKET_SAMPLES (15)
+  const isBucketLockedNeutral = sampleTotal < MIN_BUCKET_SAMPLES;
+  const effectiveBaselineWin = isBucketLockedNeutral
+    ? neutralBaselineWinRate
+    : priors.baselineWinRate;
+  const effectiveBaselineExp = isBucketLockedNeutral
+    ? neutralBaselineExpR
+    : priors.baselineExpectancyR;
+  const rawW = sampleTotal > 0 ? sampleWins / sampleTotal : effectiveBaselineWin;
+  const rawE = sampleTotal > 0 ? sampleSumR / sampleTotal : effectiveBaselineExp;
 
-  const ebWinBase = (sampleTotal * rawW + m * priors.baselineWinRate) / (sampleTotal + m);
-  const ebExpBase = (sampleTotal * rawE + m * priors.baselineExpectancyR) / (sampleTotal + m);
+  const ebWinBase = isBucketLockedNeutral
+    ? neutralBaselineWinRate
+    : (sampleTotal * rawW + m * effectiveBaselineWin) / (sampleTotal + m);
+  const ebExpBase = isBucketLockedNeutral
+    ? neutralBaselineExpR
+    : (sampleTotal * rawE + m * effectiveBaselineExp) / (sampleTotal + m);
 
   // Feature-conditioned shift relative to neutral threshold 0.55
   const featureDelta = compositeFeatureScore - 0.55;
@@ -1049,8 +924,7 @@ export function scoreSetupExpectancy(
   );
 
   const hasLiveFlow = Boolean(
-    flowSnapshot &&
-      (typeof flowSnapshot.pecletNumber === "number" || typeof flowSnapshot.impulsePeclet === "number")
+    flowSnapshot && typeof flowSnapshot.pecletNumber === "number"
   );
   let rejectionReason: string | null = null;
   if (regimeClassification.shouldStandAside || regimeClassification.regime === "LOW_EDGE_CHOP") {
@@ -1375,10 +1249,14 @@ export function selectOptimalSmallAccountContract(params: {
     }
   }
 
-  stage1.sort((a, b) => b.score - a.score);
-  stage2.sort((a, b) => b.score - a.score);
-  stage3.sort((a, b) => b.score - a.score);
-  const chosen = stage1[0] ?? stage2[0] ?? stage3[0];
+  // 1A: Rank qualifying contracts directly by NetEV(K,T) without hard DTE stage overrides
+  const allScored: ScoredCand[] = [...stage1, ...stage2, ...stage3];
+  allScored.sort((a, b) => {
+    const netEvDiff = b.netEv - a.netEv;
+    if (Math.abs(netEvDiff) > 0.005) return netEvDiff;
+    return b.score - a.score;
+  });
+  const chosen = allScored[0];
   if (!chosen) return null;
 
   return {

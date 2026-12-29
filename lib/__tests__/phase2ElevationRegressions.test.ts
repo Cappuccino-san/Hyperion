@@ -138,7 +138,7 @@ test("P0-A1: High-IV fallback prefers qualifying 1-2DTE and falls back to 0DTE w
   assert.equal(pickedStage1?.contractsQty, 1);
   assert.ok((pickedStage1?.totalOutlay ?? 999) <= 100);
 
-  // Case 2: 1DTE is also > $0.99 ($1.35), only OTM 0DTE ($0.72) is <= $0.99 -> Stage 2 selects 0DTE without returning null
+  // Case 2: 1DTE is priced out ($1.35 > $0.99), only High-IV (27%) 0DTE SPY single-leg remains -> Stage 3 IV <= 15% guard vetoes High-IV SPY 0DTE
   const chainOnly0DteSubDollar: NormalizedOptionContract[] = [
     chainWithMultiDte[0],
     chainWithMultiDte[1],
@@ -150,7 +150,7 @@ test("P0-A1: High-IV fallback prefers qualifying 1-2DTE and falls back to 0DTE w
     },
   ];
 
-  const pickedStage2 = await selectSmallAccountContract({
+  const pickedStage2HighIv = await selectSmallAccountContract({
     ticker: "SPY",
     contractType: "CALL",
     spotPrice: 655,
@@ -165,17 +165,33 @@ test("P0-A1: High-IV fallback prefers qualifying 1-2DTE and falls back to 0DTE w
     absImpulsePeclet: 2.1,
     remainingExpectedMove: 6.5,
   });
-  assert.ok(pickedStage2, "Stage 2 must keep qualifying 0DTE alive instead of returning null");
-  assert.equal(pickedStage2?.expiration, exp0);
-  assert.equal(pickedStage2?.strike, 659);
-  assert.ok((pickedStage2?.totalOutlay ?? 999) <= 100);
+  assert.equal(pickedStage2HighIv, null, "Stage 3 must veto High-IV (>15%) SPY single-leg 0DTE");
+
+  // Case 2b: Under 1A, even Low-IV (14%) SPY 0DTE single-leg is strictly disabled (only 1-2 trading-day DTE allowed)
+  const chainLowIv0Dte = chainOnly0DteSubDollar.map((c) => ({ ...c, iv: 0.14 }));
+  const pickedStage2LowIv = await selectSmallAccountContract({
+    ticker: "SPY",
+    contractType: "CALL",
+    spotPrice: 655,
+    target1Spot: 659.5,
+    target2Spot: 662,
+    stopLossSpot: 653,
+    contracts: chainLowIv0Dte,
+    nowEt,
+    zeroDteCallWall: 663,
+    zeroDtePutWall: 650,
+    regime: "NEG_GAMMA_TREND",
+    absImpulsePeclet: 2.1,
+    remainingExpectedMove: 6.5,
+  });
+  assert.equal(pickedStage2LowIv, null, "1A must reject same-day 0DTE single-legs even in Low-IV");
 });
 
 test("P0-A2: Full 2C/2P daily capacity, 15m shakeout/win-continuation, chop kill-switch & global single-slot lock", async () => {
   await withTempCacheDir(async () => {
     const testDate = "2026-11-23";
-    const tOpen = Math.floor(new Date("2026-11-23T15:00:00Z").getTime() / 1000); // 10:00 EST
-    const tClose1 = tOpen + 900; // 10:15 EST
+    const tOpen = Math.floor(new Date("2026-11-23T14:35:00Z").getTime() / 1000); // 09:35 EST
+    const tClose1 = tOpen + 600; // 09:45 EST
 
     // 1. Shakeout recovery after +15m (900s >= 900s, < 1800s) is permitted on same-direction CALL
     saveTradeStore({
@@ -205,26 +221,27 @@ test("P0-A2: Full 2C/2P daily capacity, 15m shakeout/win-continuation, chop kill
           closedAt: "10:15 AM",
           closedTs: tClose1,
           closedSpotPrice: 655.2,
-          pnlOptionPct: 2.0,
-          exitReason: "BREAKEVEN_RATCHET_STOP",
+          pnlOptionPct: 12.5,
+          exitReason: "OPTION PROFIT RATCHET (+40% -> +10% PROFIT LOCK)",
         },
       ],
       alerts: [],
       prevSpotPrices: { SPY: 654.8 },
     });
 
+    const nextTradingExp = "2026-11-24";
     const chain: NormalizedOptionContract[] = [
       {
-        symbol: "SPY261123C00657000",
+        symbol: "SPY261124C00657000",
         strike: 657,
-        expiration: testDate,
+        expiration: nextTradingExp,
         optionType: "C",
         bid: 0.74,
         ask: 0.76,
         last: 0.75,
         volume: 12000,
         openInterest: 10000,
-        iv: 0.18,
+        iv: 0.14,
         delta: 0.40,
         gamma: 0.05,
         vega: 0.06,
@@ -232,7 +249,7 @@ test("P0-A2: Full 2C/2P daily capacity, 15m shakeout/win-continuation, chop kill
       },
     ];
 
-    const shakeoutTs = tClose1 + 960; // 10:31 EST (+16m >= 15m)
+    const shakeoutTs = tClose1 + 960; // 10:01 EST (+16m >= 15m, inside < 10:05 ET window)
     const reEntryRes = await evaluateTradeSignals({
       ticker: "SPY",
       spotPrice: 656.2,
@@ -240,6 +257,7 @@ test("P0-A2: Full 2C/2P daily capacity, 15m shakeout/win-continuation, chop kill
       callWall: 662.0,
       putWall: 650.0,
       zeroGamma: 655.0,
+      hasLiveStructuralWalls: true,
       priorClose: 654.5,
       premarketFlowVwap: 655.4,
       divergence5m: "BULL",
@@ -376,7 +394,7 @@ test("P0-A2: Full 2C/2P daily capacity, 15m shakeout/win-continuation, chop kill
       prevSpotPrices: { SPY: 654.8 },
     });
 
-    const afterTwoLossesTs = tOpen + 7200; // 12:00 EST (+60m cooldown)
+    const afterTwoLossesTs = tOpen + 5400; // 11:30 EST (inside < 12:00 ET morning window, +30m cooldown)
     const killSwitchRes = await evaluateTradeSignals({
       ticker: "SPY",
       spotPrice: 656.2,
@@ -407,7 +425,7 @@ test("P0-D2: Black Friday 2026-11-27 early-close bounds & EST 0DTE expiration li
   const bfBounds = getSessionBoundsEt("2026-11-27");
   assert.equal(bfBounds.isTradingDay, true);
   assert.equal(bfBounds.isEarlyClose, true);
-  assert.equal(bfBounds.entryCutoffMins, 690, "11:30 ET entry cutoff on half-day");
+  assert.equal(bfBounds.entryCutoffMins, 605, "10:05 ET opening-drive entry cutoff on half-day");
   assert.equal(bfBounds.eodFlatMins, 775, "12:55 ET MOC flat on half-day");
   assert.equal(bfBounds.rthCloseMins, 780, "13:00 ET RTH close on half-day");
 
@@ -582,10 +600,11 @@ test("P0-D1 & P0-A4: Single-writer ledger lock, SHORT_OPEN slot classification, 
     assert.equal(migrated.featureWeights.flowVwapBand, 1.0);
     assert.equal(migrated.baselineExpectancyR, 0.0);
 
-    // Seed clean empty trade store and verify SYNC_GAIA_TICKER_SIGNALS never creates trades
-    const today = new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" });
+    // Seed clean empty trade store using deterministic RTH trading date (never wall-clock coupled)
+    const detDate = new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" });
+    const detTsSec = Math.floor(Date.parse("2026-11-23T15:15:00Z") / 1000);
     saveTradeStore({
-      date: today,
+      date: detDate,
       activePositions: {},
       closedPositions: [],
       alerts: [],
@@ -595,7 +614,7 @@ test("P0-D1 & P0-A4: Single-writer ledger lock, SHORT_OPEN slot classification, 
     const directSync = await syncGaiaTickerSignalsToDiscord({
       ticker: "SPY",
       spotPrice: 655,
-      sessionDate: today,
+      sessionDate: detDate,
       activeFsmState: "LONG",
       macroRegime: "CALL",
       chiPct: 72,
@@ -605,7 +624,7 @@ test("P0-D1 & P0-A4: Single-writer ledger lock, SHORT_OPEN slot classification, 
           id: "client-sig-1",
           type: "LONG",
           price: 655,
-          timestamp: Math.floor(Date.now() / 1000),
+          timestamp: detTsSec,
           label: "LONG · OPEN",
         },
       ],
@@ -623,7 +642,7 @@ test("P0-D1 & P0-A4: Single-writer ledger lock, SHORT_OPEN slot classification, 
         action: "SYNC_GAIA_TICKER_SIGNALS",
         ticker: "QQQ",
         spotPrice: 575,
-        sessionDate: today,
+        sessionDate: detDate,
         activeFsmState: "SHORT",
         macroRegime: "PUT",
         chiPct: 31,
@@ -634,101 +653,105 @@ test("P0-D1 & P0-A4: Single-writer ledger lock, SHORT_OPEN slot classification, 
     const routeJson = await routeRes.json();
     assert.equal(routeRes.status, 200);
     assert.equal(routeJson.dispatchedCount, 0);
-    assert.equal(Object.keys(loadTradeStore().activePositions).length, 0);
+    assert.equal(Object.keys(loadTradeStore(detDate).activePositions).length, 0);
   });
 });
 
 test("SPY/QQQ Autonomous Execution & Discord Allowlist Gate: blocks IWM, NVDA, and all non-SPY/QQQ tickers", async () => {
   await withTempCacheDir(async () => {
-    const today = new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" });
+    const detDate = "2026-11-23";
+    const detTsSec = Math.floor(Date.parse("2026-11-23T15:15:00Z") / 1000);
     saveTradeStore({
-      date: today,
+      date: detDate,
       activePositions: {},
       closedPositions: [],
       alerts: [],
       prevSpotPrices: {},
     });
 
-    // 1. DEFAULT_WATCH_TICKERS is strictly ["SPY", "QQQ"]
+    // 1. DEFAULT_WATCH_TICKERS & DISCORD_ALLOWED_TICKERS are strictly ["SPY", "QQQ"]
     assert.deepEqual(Array.from(DEFAULT_WATCH_TICKERS), ["SPY", "QQQ"]);
     assert.deepEqual(Array.from(DISCORD_ALLOWED_TICKERS), ["SPY", "QQQ"]);
 
-    // 2. Browsing IWM or NVDA never enrolls them into daemon tracking
+    // 2. Browsing unapproved tickers (IWM, NVDA, TSLA) never enrolls them into daemon tracking
     assert.deepEqual(registerActiveTrackedTicker("IWM"), ["SPY", "QQQ"]);
     assert.deepEqual(registerActiveTrackedTicker("NVDA"), ["SPY", "QQQ"]);
+    assert.deepEqual(registerActiveTrackedTicker("TSLA"), ["SPY", "QQQ"]);
     assert.deepEqual(getActiveTrackedTickers(), ["SPY", "QQQ"]);
 
     // 3. Already-open legacy position still stays visible in getActiveTrackedTickers() solely so STC/MOC can close it cleanly
+    const activeStoreDate = new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" });
     saveTradeStore({
-      date: today,
+      date: activeStoreDate,
       activePositions: {
-        IWM: {
-          id: "legacy-iwm-open",
-          ticker: "IWM",
+        NVDA: {
+          id: "legacy-nvda-open",
+          ticker: "NVDA",
           contractType: "PUT",
-          contractLabel: "IWM 265P",
-          strike: 265,
-          expiration: today,
+          contractLabel: "NVDA 140P",
+          strike: 140,
+          expiration: detDate,
           setupName: "Legacy Open",
           status: "OPEN",
-          btoSpotPrice: 266,
+          btoSpotPrice: 141,
           btoOptionMid: 0.65,
           contractsQty: 1,
           remainingQty: 1,
           totalOutlay: 65,
-          target1Spot: 264,
-          target2Spot: 262,
-          stopLossSpot: 267.5,
+          target1Spot: 139,
+          target2Spot: 137,
+          stopLossSpot: 142.5,
           openedAt: "10:00 AM",
-          openedTs: Math.floor(Date.now() / 1000) - 300,
+          openedTs: detTsSec - 300,
         },
       },
       closedPositions: [],
       alerts: [],
       prevSpotPrices: {},
     });
-    assert.deepEqual(getActiveTrackedTickers(), ["SPY", "QQQ", "IWM"]);
+    assert.deepEqual(getActiveTrackedTickers(), ["SPY", "QQQ", "NVDA"]);
 
-    // 4. Outbound Discord trade & level-migration alerts hard-block non-SPY/QQQ tickers
+    // 4. Outbound Discord trade & level-migration alerts hard-block non-allowlisted tickers (IWM/NVDA/TSLA)
     assert.equal(isDiscordTickerAllowed("SPY"), true);
     assert.equal(isDiscordTickerAllowed("QQQ"), true);
     assert.equal(isDiscordTickerAllowed("IWM"), false);
     assert.equal(isDiscordTickerAllowed("NVDA"), false);
+    assert.equal(isDiscordTickerAllowed("TSLA"), false);
 
     const blockedDirect = await sendDiscordTradeAlert(
       {
-        id: "iwm-bto-blocked",
+        id: "nvda-bto-blocked",
         timestamp: "10:15 AM",
-        ts: Math.floor(Date.now() / 1000),
-        ticker: "IWM",
+        ts: detTsSec,
+        ticker: "NVDA",
         action: "BUY_TO_OPEN",
         contractType: "PUT",
-        contractLabel: "IWM 265P",
-        strike: 265,
-        expiration: today,
+        contractLabel: "NVDA 140P",
+        strike: 140,
+        expiration: detDate,
         setupName: "Bearish Zero-Gamma Flush",
         reason: "Entry",
         status: "OPEN",
-        spotPrice: 265.5,
-        btoSpotPrice: 265.5,
-        target1Spot: 263.5,
-        target2Spot: 262.0,
-        stopLossSpot: 267.0,
+        spotPrice: 141.5,
+        btoSpotPrice: 141.5,
+        target1Spot: 139.5,
+        target2Spot: 138.0,
+        stopLossSpot: 143.0,
         optionMid: 0.65,
         btoOptionMid: 0.65,
         contractsQty: 1,
         remainingQty: 1,
         totalOutlay: 65,
-        message: "Blocked non-SPY/QQQ",
+        message: "Blocked non-allowlisted ticker",
       },
       "https://discord.com/api/webhooks/123456789012345678/validToken123"
     );
-    assert.equal(blockedDirect, false, "sendDiscordTradeAlert must never dispatch IWM alerts");
+    assert.equal(blockedDirect, false, "sendDiscordTradeAlert must never dispatch NVDA alerts");
 
     const prevAdminToken = process.env.HYPERION_ADMIN_TOKEN;
     process.env.HYPERION_ADMIN_TOKEN = "test-admin-lock-token";
     try {
-      for (const blockedSym of ["IWM", "NVDA"]) {
+      for (const blockedSym of ["NVDA", "TSLA"]) {
         const routeBlocked = await postDiscordRoute(
           new NextRequest("http://localhost:3000/api/discord", {
             method: "POST",

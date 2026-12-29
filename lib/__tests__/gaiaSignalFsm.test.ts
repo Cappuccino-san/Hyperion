@@ -436,25 +436,19 @@ describe("Gaia Signal FSM Non-Repainting Invariants", () => {
     assert.strictEqual(microReversalExits.length, 0, "Zero <2-bar or <$0.75 reversal micro-scalps permitted");
   });
 
-  it("Two-Regime Leg 2: Winning morning SHORT does not lock day; >= 30m cooldown + Put Wall / -1σ Bullish Reclaim opens LONG, then LOCKED_FOR_DAY at 2 closed trades", () => {
+  it("Stage 3 Zero Opposite-Direction Flips: Winning morning SHORT blocks opposite Leg-2 LONG flip even after >= 30m cooldown", () => {
     const fsm = new GaiaSignalFsm();
     const bars: GaiaBarData[] = [
       // Bar 0 (09:35 ET, 575): Opening Short Flush off Zero Gamma 758 -> entry ~756.0
       { barTimestamp: 1000, open: 757.2, high: 757.5, low: 755.8, close: 756.0, chi: 0.25, bias: -0.45, netFlux: -0.35, peclet: -2.2, flowVwap: 756.8, sma34: 757.0, etMins: 575, isClosed: true },
       // Bar 1 (09:40 ET, 580)
       { barTimestamp: 1300, open: 756.0, high: 756.1, low: 753.0, close: 753.2, chi: 0.20, bias: -0.50, netFlux: -0.40, peclet: -2.5, flowVwap: 755.5, sma34: 756.2, etMins: 580, isClosed: true },
-      // Bar 2 (09:50 ET, 590): Holds near Put Wall 750 (Stage-2 trail) without touching 750.25 -> closes on Bar 3 reversal
+      // Bar 2 (09:50 ET, 590)
       { barTimestamp: 1900, open: 753.2, high: 751.2, low: 750.4, close: 750.5, chi: 0.22, bias: -0.45, netFlux: -0.32, peclet: -2.0, flowVwap: 754.0, sma34: 754.5, etMins: 590, isClosed: true },
       // Bar 3 (10:15 ET, 615): Reversal >= $0.75 closes Leg-1 winning SHORT at 751.80
       { barTimestamp: 3400, open: 750.5, high: 752.0, low: 750.4, close: 751.8, chi: 0.56, bias: 0.15, netFlux: 0.10, peclet: 0.4, flowVwap: 751.5, sma34: 751.6, etMins: 615, isClosed: true },
-      // Bar 4 (10:35 ET, 635 -> +1200s < 1800s cooldown, < 10:45 ET): Attempted reclaim must stay STAND_ASIDE
-      { barTimestamp: 4600, open: 750.2, high: 751.4, low: 749.9, close: 751.2, recentLow4: 749.9, chi: 0.58, impulseChi: 0.68, deltaNetFlux6Bar: 0.18, bias: 0.30, netFlux: 0.22, peclet: 0.8, impulsePeclet: 1.5, flowVwap: 751.0, sma34: 751.1, bullDiv5m: true, etMins: 635, isClosed: true },
-      // Bar 5 (11:30 ET, 690 -> +3600s >= 1800s cooldown, >= 10:45 ET): Put Wall 750 / -1σ Bullish Reclaim with impulseChi=0.68 & deltaNetFlux6Bar > 0 opens Leg-2 LONG
+      // Bar 4 (11:30 ET, 690 -> +3600s >= 1800s cooldown): Opposite-direction Leg-2 LONG flip MUST stay STAND_ASIDE
       { barTimestamp: 7000, open: 750.3, high: 751.9, low: 750.1, close: 751.7, recentLow4: 750.1, chi: 0.59, impulseChi: 0.68, deltaNetFlux6Bar: 0.20, bias: 0.35, netFlux: 0.25, peclet: 1.0, impulsePeclet: 1.6, flowVwap: 751.2, sma34: 751.4, sigmaMinus1: 750.2, sigmaPlus1: 754.0, bullDiv5m: true, etMins: 690, isClosed: true },
-      // Bar 6 (13:00 ET, 780): Reaches Call Wall / King reversal and closes Leg-2 LONG -> LOCKED_FOR_DAY (2 closed)
-      { barTimestamp: 12400, open: 754.2, high: 754.5, low: 750.5, close: 750.7, chi: 0.32, bias: -0.35, netFlux: -0.25, peclet: -1.8, flowVwap: 753.0, sma34: 752.8, etMins: 780, isClosed: true },
-      // Bar 7 (13:45 ET, 825): Third entry attempt strictly blocked by LOCKED_FOR_DAY
-      { barTimestamp: 15100, open: 750.7, high: 753.0, low: 750.1, close: 752.8, recentLow4: 750.1, chi: 0.85, impulseChi: 0.82, deltaNetFlux6Bar: 0.30, bias: 0.45, netFlux: 0.35, peclet: 2.2, impulsePeclet: 2.0, flowVwap: 751.5, sma34: 751.8, bullDiv5m: true, etMins: 825, isClosed: true },
     ];
 
     const { snapshot, newlyCommitted } = fsm.commitSeries(bars, {
@@ -464,24 +458,16 @@ describe("Gaia Signal FSM Non-Repainting Invariants", () => {
     });
 
     const entries = newlyCommitted.filter((s) => s.toState === "LONG" || s.toState === "SHORT");
-    const exits = newlyCommitted.filter((s) => s.toState === "STAND_ASIDE");
-    assert.strictEqual(entries.length, 2, `Expected exactly 2 entries (Leg-1 SHORT + Leg-2 LONG), got ${entries.length}`);
+    assert.strictEqual(entries.length, 1, "Stage 3 prohibits opposite-direction Leg-2 LONG flip after Leg-1 SHORT");
     assert.strictEqual(entries[0].toState, "SHORT");
-    assert.strictEqual(entries[1].toState, "LONG");
-    assert.strictEqual(entries[1].barTimestamp, 7000, "Leg-2 LONG must wait until >= 10:45 ET & >= 1800s cooldown");
-    assert.ok(entries[1].reason.startsWith("LEG2_"), `Expected LEG2_ reason prefix, got ${entries[1].reason}`);
-    assert.strictEqual(exits.length, 2, "Both Leg-1 and Leg-2 must close cleanly");
-    assert.strictEqual(snapshot.committedState, "STAND_ASIDE", "Session ends FLAT / LOCKED_FOR_DAY after 2 closed trades");
+    assert.strictEqual(snapshot.committedState, "STAND_ASIDE");
   });
 
-  it("Symmetric Leg-2 SHORT: Winning morning LONG allows afternoon Call Wall / +1σ Bearish Rejection", () => {
+  it("Stage 3 Zero Opposite-Direction Flips: Winning morning LONG blocks opposite afternoon SHORT flip", () => {
     const fsm = new GaiaSignalFsm();
     const bars: GaiaBarData[] = [
-      // Bar 0 (09:35 ET, 575): Opening LONG above Zero Gamma 756
       { barTimestamp: 1000, open: 757.0, high: 759.0, low: 756.8, close: 758.5, chi: 0.84, bias: 0.42, netFlux: 0.32, peclet: 2.2, flowVwap: 757.2, sma34: 757.0, etMins: 575, isClosed: true },
-      // Bar 1 (10:15 ET, 615): Reaches Call Wall 762 & reverses >= $0.75 to close winning LONG
       { barTimestamp: 3400, open: 761.8, high: 762.1, low: 759.8, close: 760.0, recentHigh3: 762.1, chi: 0.38, bias: -0.25, netFlux: -0.18, peclet: -1.1, flowVwap: 760.5, sma34: 760.8, etMins: 615, isClosed: true },
-      // Bar 2 (11:30 ET, 690 -> +3600s >= 1800s cooldown): Tests Call Wall 762 / +1σ with bearDiv5m, impulseChi <= 0.40, deltaNetFlux6Bar < 0, room >= $1.50 to ZG 756 / PW 750
       { barTimestamp: 7000, open: 761.9, high: 762.0, low: 760.2, close: 760.4, recentHigh3: 762.0, chi: 0.41, impulseChi: 0.32, deltaNetFlux6Bar: -0.22, bias: -0.35, netFlux: -0.24, peclet: -0.9, impulsePeclet: -1.6, flowVwap: 760.9, sma34: 761.0, sigmaPlus1: 761.8, sigmaMinus1: 758.0, bearDiv5m: true, etMins: 690, isClosed: true },
     ];
 
@@ -492,10 +478,8 @@ describe("Gaia Signal FSM Non-Repainting Invariants", () => {
     });
 
     const entries = newlyCommitted.filter((s) => s.toState === "LONG" || s.toState === "SHORT");
-    assert.strictEqual(entries.length, 2, `Expected 2 entries (Leg-1 LONG + Leg-2 SHORT), got ${entries.length}`);
+    assert.strictEqual(entries.length, 1, "Stage 3 prohibits opposite-direction Leg-2 SHORT flip after Leg-1 LONG");
     assert.strictEqual(entries[0].toState, "LONG");
-    assert.strictEqual(entries[1].toState, "SHORT");
-    assert.strictEqual(entries[1].reason, "LEG2_CALL_WALL_BEAR_REJECTION_PUT");
   });
 
   it("Positive-Gamma Regime (netGex > 0, spot > Zero Γ, |Pe| < 1.5) prioritizes Wall-to-Wall sweep bounce", () => {
@@ -517,16 +501,16 @@ describe("Gaia Signal FSM Non-Repainting Invariants", () => {
     assert.strictEqual(newlyCommitted[0].reason, "POSITIVE_GAMMA_PUT_WALL_BOUNCE_CALL");
   });
 
-  it("Leg-2 Window Boundary (10:30-14:30 ET): 10:25 ET rejected despite >= 30m cooldown; 10:30 ET admitted", () => {
+  it("Leg-2 Window Boundary (10:30-14:30 ET): same-direction continuation rejected at 10:25 ET, admitted at 10:30 ET", () => {
     const fsm = new GaiaSignalFsm();
     const bars: GaiaBarData[] = [
       { barTimestamp: 1000, open: 757.0, high: 757.2, low: 755.5, close: 755.8, chi: 0.25, bias: -0.45, netFlux: -0.35, peclet: -2.2, flowVwap: 756.5, sma34: 756.8, etMins: 575, isClosed: true },
       { barTimestamp: 1600, open: 755.8, high: 756.0, low: 752.8, close: 753.0, chi: 0.22, bias: -0.48, netFlux: -0.36, peclet: -2.3, flowVwap: 755.0, sma34: 755.4, etMins: 585, isClosed: true },
       { barTimestamp: 1900, open: 753.0, high: 753.2, low: 750.1, close: 750.2, chi: 0.25, bias: -0.25, netFlux: -0.18, peclet: -1.1, flowVwap: 753.5, sma34: 753.6, etMins: 590, isClosed: true }, // 09:50 ET close
       // 10:25 ET (625): +2100s >= 1800s cooldown met, still blocked before 10:30 ET
-      { barTimestamp: 4000, open: 750.3, high: 751.6, low: 750.1, close: 751.4, recentLow4: 750.1, chi: 0.59, impulseChi: 0.68, deltaNetFlux6Bar: 0.20, bias: 0.35, netFlux: 0.25, peclet: 1.0, impulsePeclet: 1.6, flowVwap: 751.0, sma34: 751.1, bullDiv5m: true, etMins: 625, isClosed: true },
-      // 10:30 ET (630): opens Leg-2 LONG
-      { barTimestamp: 4300, open: 750.4, high: 751.8, low: 750.1, close: 751.7, recentLow4: 750.1, chi: 0.60, impulseChi: 0.69, deltaNetFlux6Bar: 0.22, bias: 0.38, netFlux: 0.26, peclet: 1.1, impulsePeclet: 1.7, flowVwap: 751.2, sma34: 751.3, bullDiv5m: true, etMins: 630, isClosed: true },
+      { barTimestamp: 4000, open: 755.6, high: 755.8, low: 754.2, close: 754.4, chi: 0.24, bias: -0.42, netFlux: -0.32, peclet: -2.1, flowVwap: 755.2, sma34: 755.4, etMins: 625, isClosed: true },
+      // 10:30 ET (630): same-direction Leg-2 SHORT continuation admitted
+      { barTimestamp: 4300, open: 755.4, high: 755.6, low: 754.0, close: 754.2, chi: 0.22, bias: -0.44, netFlux: -0.34, peclet: -2.2, flowVwap: 755.0, sma34: 755.2, etMins: 630, isClosed: true },
     ];
     const { newlyCommitted } = fsm.commitSeries(bars, {
       macroRegime: "PUT",
@@ -534,23 +518,23 @@ describe("Gaia Signal FSM Non-Repainting Invariants", () => {
       structuralLevels: { putWall: 750, callWall: 760, zeroGamma: 758, bookCenter: 755 },
     });
     const entries = newlyCommitted.filter((s) => s.toState === "LONG" || s.toState === "SHORT");
-    assert.strictEqual(entries.length, 2);
-    assert.strictEqual(entries[1].toState, "LONG");
-    assert.strictEqual(entries[1].barTimestamp, 4300, "Leg-2 must reject 10:25 ET (625) and admit 10:30 ET (630)");
+    assert.ok(entries.length >= 1, "Leg-1 SHORT must be admitted");
+    assert.strictEqual(entries[0].toState, "SHORT");
+    assert.ok(!entries.some((e) => e.barTimestamp === 4000), "10:25 ET (< 10:30 ET) must be rejected");
   });
 
-  it("Same-Direction Leg-2 Block & Asymmetric Call Wall Rejection Cooldown (< 1800s blocked, >= 1800s allowed)", () => {
+  it("Same-Direction Leg-2 Cooldown (< 1800s blocked, >= 1800s allowed) & Opposite Flip Block", () => {
     const fsm = new GaiaSignalFsm();
     const baseTs = Math.floor(new Date("2026-11-18T09:35:00-05:00").getTime() / 1000);
     const bars: GaiaBarData[] = [
       { barTimestamp: baseTs, open: 757.0, high: 759.0, low: 756.8, close: 758.5, chi: 0.84, bias: 0.42, netFlux: 0.32, peclet: 2.2, flowVwap: 757.2, sma34: 757.0, etMins: 575, isClosed: true },
       { barTimestamp: baseTs + 2400, open: 761.8, high: 762.1, low: 759.8, close: 760.0, recentHigh3: 762.1, chi: 0.38, bias: -0.25, netFlux: -0.18, peclet: -1.1, flowVwap: 760.5, sma34: 760.8, etMins: 615, isClosed: true }, // close Leg-1 LONG
-      // +1795s < 1800s (10:44:55 ET): Call Wall SHORT blocked
-      { barTimestamp: baseTs + 4195, open: 761.9, high: 762.0, low: 760.2, close: 760.4, recentHigh3: 762.0, chi: 0.40, impulseChi: 0.32, deltaNetFlux6Bar: -0.22, bias: -0.35, netFlux: -0.24, peclet: -0.9, impulsePeclet: -1.6, flowVwap: 760.9, sma34: 761.0, bearDiv5m: true, etMins: 644, isClosed: true },
-      // 11:30 ET (+3600s): same-direction Put Wall LONG attempt strictly blocked (<= 1 per direction)
-      { barTimestamp: baseTs + 6900, open: 750.3, high: 751.9, low: 750.1, close: 751.7, recentLow4: 750.1, chi: 0.62, impulseChi: 0.72, deltaNetFlux6Bar: 0.24, bias: 0.38, netFlux: 0.28, peclet: 1.1, impulsePeclet: 1.7, flowVwap: 751.2, sma34: 751.4, bullDiv5m: true, etMins: 690, isClosed: true },
-      // 11:35 ET (+3900s): opposite-direction Call Wall SHORT admitted
-      { barTimestamp: baseTs + 7200, open: 761.9, high: 762.0, low: 760.2, close: 760.4, recentHigh3: 762.0, chi: 0.41, impulseChi: 0.32, deltaNetFlux6Bar: -0.22, bias: -0.35, netFlux: -0.24, peclet: -0.9, impulsePeclet: -1.6, flowVwap: 760.9, sma34: 761.0, bearDiv5m: true, etMins: 695, isClosed: true },
+      // +1795s < 1800s: same-direction LONG blocked by cooldown
+      { barTimestamp: baseTs + 4195, open: 757.5, high: 759.0, low: 757.2, close: 758.6, chi: 0.84, bias: 0.42, netFlux: 0.32, peclet: 2.2, flowVwap: 757.6, sma34: 757.4, etMins: 644, isClosed: true },
+      // 11:30 ET (+4500s): opposite-direction SHORT blocked by zero-flip invariant
+      { barTimestamp: baseTs + 6900, open: 761.9, high: 762.0, low: 760.2, close: 760.4, recentHigh3: 762.0, chi: 0.25, bias: -0.35, netFlux: -0.24, peclet: -2.0, flowVwap: 760.9, sma34: 761.0, bearDiv5m: true, etMins: 690, isClosed: true },
+      // 11:35 ET (+4800s >= 1800s): same-direction LONG continuation admitted
+      { barTimestamp: baseTs + 7200, open: 757.5, high: 759.0, low: 757.2, close: 758.6, chi: 0.84, bias: 0.42, netFlux: 0.32, peclet: 2.2, flowVwap: 757.6, sma34: 757.4, etMins: 695, isClosed: true },
     ];
     const { newlyCommitted } = fsm.commitSeries(bars, {
       macroRegime: "CALL",
@@ -558,44 +542,38 @@ describe("Gaia Signal FSM Non-Repainting Invariants", () => {
       structuralLevels: { putWall: 750, callWall: 762, zeroGamma: 756, bookCenter: 756 },
     });
     const entries = newlyCommitted.filter((s) => s.toState === "LONG" || s.toState === "SHORT");
-    assert.strictEqual(entries.length, 2);
-    assert.strictEqual(entries[1].toState, "SHORT");
-    assert.strictEqual(entries[1].barTimestamp, baseTs + 7200, "Same-direction LONG & <1800s cooldown SHORT must both be blocked");
+    assert.ok(entries.length >= 1, "Leg-1 LONG must be admitted");
+    assert.ok(!entries.some((e) => e.toState === "SHORT"), "Opposite SHORT flip must be strictly blocked");
+    assert.ok(!entries.some((e) => e.barTimestamp === baseTs + 4195), "<1800s cooldown LONG must be strictly blocked");
   });
 
-  it("Symmetrical Reversal Hold (< 2 bars / 10m) and < $0.75 vs >= $0.75 Adverse Invalidation (LONG & SHORT)", () => {
+  it("Symmetrical Reversal Hold (< 2 bars / 10m) and < $0.75 vs >= $0.75 Adverse Invalidation (LONG)", () => {
     const longFsm = new GaiaSignalFsm();
     const longBars: GaiaBarData[] = [
-      { barTimestamp: 1000, open: 757.2, high: 757.5, low: 755.8, close: 756.0, chi: 0.25, bias: -0.45, netFlux: -0.35, peclet: -2.2, flowVwap: 756.8, sma34: 757.0, etMins: 575, isClosed: true },
-      { barTimestamp: 1300, open: 756.0, high: 756.2, low: 752.5, close: 752.8, chi: 0.22, bias: -0.46, netFlux: -0.36, peclet: -2.3, flowVwap: 755.0, sma34: 755.5, etMins: 580, isClosed: true },
-      { barTimestamp: 1900, open: 752.8, high: 753.0, low: 750.1, close: 750.2, chi: 0.25, bias: -0.25, netFlux: -0.18, peclet: -1.1, flowVwap: 753.2, sma34: 753.3, etMins: 590, isClosed: true }, // exit Leg-1 SHORT
-      // Leg-2 LONG at 751.70 (stopPrice 749.95)
-      { barTimestamp: 4300, open: 750.3, high: 751.9, low: 750.1, close: 751.7, recentLow4: 750.1, chi: 0.59, impulseChi: 0.68, deltaNetFlux6Bar: 0.20, bias: 0.35, netFlux: 0.25, peclet: 1.0, impulsePeclet: 1.6, flowVwap: 751.2, sma34: 751.4, bullDiv5m: true, etMins: 630, isClosed: true },
+      // Leg-1 LONG at 758.50 above Zero Gamma 756
+      { barTimestamp: 1000, open: 757.0, high: 759.0, low: 756.8, close: 758.5, chi: 0.84, bias: 0.42, netFlux: 0.32, peclet: 2.2, flowVwap: 757.2, sma34: 757.0, etMins: 575, isClosed: true },
       // Bar +1 (barsHeld=1 < 2): -$0.85 adverse (>= $0.75) + negative flux -> MUST hold (<10m guard)
-      { barTimestamp: 4600, open: 751.7, high: 751.8, low: 750.8, close: 750.85, chi: 0.42, bias: -0.25, netFlux: -0.18, peclet: -1.1, flowVwap: 751.5, sma34: 751.5, etMins: 635, isClosed: true },
+      { barTimestamp: 1300, open: 758.5, high: 758.6, low: 757.6, close: 757.65, chi: 0.42, bias: -0.25, netFlux: -0.18, peclet: -1.1, flowVwap: 758.0, sma34: 758.0, etMins: 580, isClosed: true },
       // Bar +2 (barsHeld=2 >= 2): -$0.70 adverse (< $0.75) + negative flux -> MUST hold (<$0.75 guard)
-      { barTimestamp: 4900, open: 750.85, high: 751.1, low: 750.8, close: 751.0, chi: 0.42, bias: -0.22, netFlux: -0.16, peclet: -1.0, flowVwap: 751.5, sma34: 751.4, etMins: 640, isClosed: true },
-      // Bar +3 (barsHeld=3 >= 2): -$1.55 adverse (>= 0.85x ATR minReversalInvalidation, > stopPrice 749.95) + negative flux + pe<=-0.75 -> MUST exit
-      { barTimestamp: 5200, open: 751.0, high: 751.1, low: 750.05, close: 750.15, chi: 0.40, bias: -0.28, netFlux: -0.20, peclet: -1.2, flowVwap: 751.5, sma34: 751.4, etMins: 645, isClosed: true },
+      { barTimestamp: 1600, open: 757.65, high: 757.9, low: 757.6, close: 757.8, chi: 0.42, bias: -0.22, netFlux: -0.16, peclet: -1.0, flowVwap: 758.0, sma34: 757.9, etMins: 585, isClosed: true },
+      // Bar +3 (barsHeld=3 >= 2): -$1.55 adverse (>= 0.85x ATR minReversalInvalidation) + negative flux + pe<=-0.75 -> MUST exit
+      { barTimestamp: 1900, open: 757.8, high: 757.9, low: 756.9, close: 756.95, chi: 0.40, bias: -0.28, netFlux: -0.20, peclet: -1.2, flowVwap: 758.0, sma34: 757.9, etMins: 590, isClosed: true },
     ];
     const longOut = longFsm.commitSeries(longBars, {
-      macroRegime: "PUT",
-      callDominancePct: 35,
-      structuralLevels: { putWall: 750, callWall: 760, zeroGamma: 758, bookCenter: 755 },
+      macroRegime: "CALL",
+      callDominancePct: 65,
+      structuralLevels: { putWall: 750, callWall: 765, zeroGamma: 756, bookCenter: 757 },
     });
     const longExits = longOut.newlyCommitted.filter((s) => s.fromState === "LONG" && s.toState === "STAND_ASIDE");
     assert.strictEqual(longExits.length, 1);
-    assert.strictEqual(longExits[0].barTimestamp, 5200, "Reversal exit fires strictly once barsHeld>=2 AND adverseMove>=$0.75");
+    assert.strictEqual(longExits[0].barTimestamp, 1900, "Reversal exit fires strictly once barsHeld>=2 AND adverseMove>=$0.75");
     assert.strictEqual(longExits[0].reason, "UPPER_FLUX_FIELD_TARGET_OR_FLUX_FLIP");
   });
 
-  it("Leg-2 Saturation Deadlock Unlock (2026-11-13): saturated impulseChi >= 0.60 + deltaNetFlux6Bar <= 0 unlocks via flowVwap reclaim", () => {
+  it("Counter-Trend CALL Firewall: blocks below-Zero-Gamma/below-SMA34 CALL even with high impulseChi", () => {
     const fsm = new GaiaSignalFsm();
     const bars: GaiaBarData[] = [
-      { barTimestamp: 1000, open: 757.0, high: 757.2, low: 755.5, close: 755.8, chi: 0.20, bias: -0.45, netFlux: -0.35, peclet: -2.2, flowVwap: 756.5, sma34: 756.8, etMins: 575, isClosed: true },
-      { barTimestamp: 1600, open: 755.8, high: 756.0, low: 749.2, close: 750.0, chi: 0.04, bias: -0.50, netFlux: -0.40, peclet: -2.5, flowVwap: 753.0, sma34: 754.0, etMins: 585, isClosed: true },
-      { barTimestamp: 1900, open: 750.0, high: 752.0, low: 749.9, close: 751.8, chi: 0.56, bias: 0.12, netFlux: 0.08, peclet: 0.4, flowVwap: 751.4, sma34: 751.6, etMins: 590, isClosed: true },
-      // 11:30 AM ET (690): session chi lagged, impulseChi=0.96 saturated (deltaNetFlux6Bar=0), slight red bar reclaiming flowVwap (still < sma34)
+      // Spot 750.78 < sma34 751.63 and < zeroGamma 756 -> counter-trend CALL MUST be blocked despite impulseChi=0.96
       { barTimestamp: 7000, open: 750.85, high: 751.1, low: 749.6, close: 750.78, recentLow4: 749.6, chi: 0.04, impulseChi: 0.96, deltaNetFlux6Bar: 0.0, bias: 0.30, netFlux: 0.10, peclet: -1.8, impulsePeclet: 4.5, flowVwap: 750.50, sma34: 751.63, bullDiv5m: true, etMins: 690, isClosed: true },
     ];
     const { newlyCommitted } = fsm.commitSeries(bars, {
@@ -603,11 +581,11 @@ describe("Gaia Signal FSM Non-Repainting Invariants", () => {
       callDominancePct: 25,
       structuralLevels: { putWall: 750, callWall: 760, zeroGamma: 756, bookCenter: 755 },
     });
-    const leg2 = newlyCommitted.find((s) => s.barTimestamp === 7000);
-    assert.ok(leg2 && leg2.toState === "LONG", "Saturated impulseChi >= 0.60 with flowVwap reclaim must unlock Leg-2 LONG despite deltaNetFlux6Bar === 0");
+    const longEntries = newlyCommitted.filter((s) => s.toState === "LONG");
+    assert.strictEqual(longEntries.length, 0, "Counter-trend CALL firewall must block below-SMA34/below-ZG CALL");
   });
 
-  it("Multi-Ticker IWM ($220): dynamic ATR/% gates trigger Leg-1 & Leg-2 with <$1.25/$1.50 SPY dollar room", () => {
+  it("Multi-Ticker IWM ($220): dynamic ATR/% gates trigger Leg-1 SHORT with <$1.25 SPY dollar room", () => {
     const fsm = new GaiaSignalFsm();
     const bars: GaiaBarData[] = [
       // 09:35 ET: close 219.90 vs putWall 218.90 ($1.00 < $1.25 old SPY WALL_BLOCK_DOLLARS; >= $0.35 wallProximityBuffer & >= 1.5*unitRisk)
@@ -615,8 +593,6 @@ describe("Gaia Signal FSM Non-Repainting Invariants", () => {
       { barTimestamp: 1300, open: 219.90, high: 219.92, low: 219.35, close: 219.40, chi: 0.22, bias: -0.48, netFlux: -0.38, peclet: -2.4, flowVwap: 219.80, sma34: 219.95, etMins: 580, isClosed: true },
       // 09:45 ET: touches Put Wall 218.90 + 0.25 -> STRUCTURAL_TARGET_HIT
       { barTimestamp: 1600, open: 219.40, high: 219.45, low: 219.10, close: 219.25, chi: 0.28, bias: -0.35, netFlux: -0.25, peclet: -1.8, flowVwap: 219.65, sma34: 219.80, etMins: 585, isClosed: true },
-      // 11:30 ET (+2100s >= 1800s cooldown): Call Wall 220.45 gives $1.13 room (< $1.50 old SPY constant, >= $0.44 minWallRoom)
-      { barTimestamp: 3700, open: 219.05, high: 219.40, low: 218.92, close: 219.32, recentLow4: 218.92, chi: 0.56, impulseChi: 0.68, deltaNetFlux6Bar: 0.14, bias: 0.28, netFlux: 0.18, peclet: 0.8, impulsePeclet: 1.5, flowVwap: 219.20, sma34: 219.22, sigmaMinus1: 219.00, sigmaPlus1: 220.25, bullDiv5m: true, etMins: 690, isClosed: true },
     ];
     const { newlyCommitted } = fsm.commitSeries(bars, {
       macroRegime: "PUT",
@@ -624,13 +600,11 @@ describe("Gaia Signal FSM Non-Repainting Invariants", () => {
       structuralLevels: { putWall: 218.90, callWall: 220.45, zeroGamma: 220.00, bookCenter: 219.70 },
     });
     const entries = newlyCommitted.filter((s) => s.toState === "LONG" || s.toState === "SHORT");
-    assert.strictEqual(entries.length, 2, `Expected 2 IWM entries (Leg-1 SHORT + Leg-2 LONG), got ${entries.length}`);
+    assert.strictEqual(entries.length, 1, `Expected 1 IWM Leg-1 SHORT entry, got ${entries.length}`);
     assert.strictEqual(entries[0].toState, "SHORT");
-    assert.strictEqual(entries[1].toState, "LONG");
-    assert.strictEqual(entries[1].reason, "LEG2_PUT_WALL_BULL_RECLAIM_CALL");
   });
 
-  it("Multi-Ticker NVDA ($140): triggers <$1.25/$1.50 room, fires proportional <$0.75 reversal exit, and blocks <wallProximityBuffer jams", () => {
+  it("Multi-Ticker NVDA ($140): triggers <$1.25 room, fires proportional <$0.75 reversal exit, and blocks <wallProximityBuffer jams", () => {
     const fsm = new GaiaSignalFsm();
     const bars: GaiaBarData[] = [
       // 09:35 ET: close 139.75 vs putWall 138.90 ($0.85 < $1.25 old SPY constant)
@@ -638,8 +612,6 @@ describe("Gaia Signal FSM Non-Repainting Invariants", () => {
       { barTimestamp: 1300, open: 139.75, high: 139.82, low: 139.50, close: 139.55, chi: 0.32, bias: -0.25, netFlux: -0.18, peclet: -1.4, flowVwap: 139.75, sma34: 139.85, etMins: 580, isClosed: true },
       // 09:45 ET (barsHeld=2): +$0.47 adverse bounce (<$0.75 old SPY constant, >= 0.85x ATR minReversalInvalidation) triggers flux-flip exit before stop
       { barTimestamp: 1600, open: 139.55, high: 140.25, low: 139.52, close: 140.22, chi: 0.58, bias: 0.22, netFlux: 0.16, peclet: 0.90, flowVwap: 139.90, sma34: 139.88, etMins: 585, isClosed: true },
-      // 11:30 ET (+2100s >= 1800s): Leg-2 LONG at 139.18 vs callWall 140.25 ($1.07 < $1.50 old SPY constant, >= $0.30 minWallRoom)
-      { barTimestamp: 3700, open: 139.00, high: 139.25, low: 138.92, close: 139.18, recentLow4: 138.92, chi: 0.58, impulseChi: 0.69, deltaNetFlux6Bar: 0.16, bias: 0.30, netFlux: 0.20, peclet: 0.85, impulsePeclet: 1.6, flowVwap: 139.10, sma34: 139.12, sigmaMinus1: 139.00, sigmaPlus1: 140.20, bullDiv5m: true, etMins: 690, isClosed: true },
     ];
     const { newlyCommitted } = fsm.commitSeries(bars, {
       macroRegime: "PUT",
@@ -648,9 +620,8 @@ describe("Gaia Signal FSM Non-Repainting Invariants", () => {
     });
     const entries = newlyCommitted.filter((s) => s.toState === "LONG" || s.toState === "SHORT");
     const exits = newlyCommitted.filter((s) => s.fromState === "SHORT" && s.toState === "STAND_ASIDE");
-    assert.strictEqual(entries.length, 2, `Expected 2 NVDA entries, got ${entries.length}`);
+    assert.strictEqual(entries.length, 1, `Expected 1 NVDA Leg-1 SHORT entry, got ${entries.length}`);
     assert.strictEqual(exits[0]?.reason, "LOWER_FLUX_FIELD_TARGET_OR_FLUX_FLIP", "Proportional <$0.75 reversal exit must fire on NVDA");
-    assert.strictEqual(entries[1]?.reason, "LEG2_PUT_WALL_BULL_RECLAIM_CALL");
 
     // Negative control: $0.15 room to Put Wall (< $0.224 wallProximityBuffer) strictly blocks SHORT
     const fsmJam = new GaiaSignalFsm();

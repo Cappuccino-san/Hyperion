@@ -92,7 +92,7 @@ export async function calibrateWalkForwardExpectancy(
     for (const s of sessions) {
       if (!s || !s.date || s.date >= sessionDate) continue;
       for (const pos of s.closedPositions || []) {
-        if (!pos) continue;
+        if (!pos || pos.originBackfill === true) continue;
         // Pool all real closed trades on this ticker (or portfolio-wide when ticker-specific N is small)
         const posTicker = (pos.ticker || "").trim().toUpperCase();
         if (posTicker && posTicker !== sym) continue;

@@ -6,6 +6,7 @@ import {
   evaluateOpeningHorizonAlignment,
 } from "@/lib/alphaScorer";
 import {
+  type ChainMode,
   type ContractType,
   type DailyTradeStore,
   type OptionTradePosition,
@@ -16,8 +17,10 @@ import {
 import { formatEtIsoDate } from "@/lib/execution/optionPricing";
 import {
   MAX_BTO_ENTRY_LAG_MINS,
+  getFlowVwapCrossLagMins,
   updateFlowTriggerTracker,
 } from "@/lib/execution/scoring/flowTriggerTracker";
+import { MORNING_ENTRY_CUTOFF_EXCLUSIVE_MINS } from "@/lib/execution/portfolioGovernor";
 import {
   computeUnifiedSniperFeatures,
   inferStrikeStep,
@@ -51,7 +54,13 @@ export function evaluateUnifiedSniperSetup(
   const minute = Number(parts.find((p) => p.type === "minute")?.value ?? 0);
   const etMins = hour * 60 + minute;
 
-  if (etMins < bounds.entryStartMins || etMins > bounds.entryCutoffMins) return null;
+  if (
+    etMins < bounds.entryStartMins ||
+    etMins >= MORNING_ENTRY_CUTOFF_EXCLUSIVE_MINS ||
+    etMins > bounds.entryCutoffMins
+  ) {
+    return null;
+  }
 
   const features = computeUnifiedSniperFeatures(bars, idx, explicitKingStrike, referenceChainIv);
   const spot = bar.close;
@@ -176,6 +185,8 @@ export interface BtoCandidateSetupResult {
     stopLossSpot: number;
     target1Spot: number;
     target2Spot: number;
+    noLiveChain?: boolean;
+    chainMode?: ChainMode;
   } | null;
   tacticalCw: number;
   tacticalPw: number;
@@ -187,6 +198,9 @@ export interface BtoCandidateSetupResult {
   flowSnap: FlowGammaVwapSnapshot | null;
   entryMetrics: ReturnType<typeof computeAdaptiveQuantMetrics>;
   entryAtr5m: number;
+  hasLiveStructuralWalls: boolean;
+  chainMode: ChainMode;
+  noLiveChain: boolean;
 }
 
 export function evaluateBtoCandidateSetup(input: {
@@ -237,43 +251,41 @@ export function evaluateBtoCandidateSetup(input: {
 
   let candidateBto: BtoCandidateSetupResult["candidateBto"] = null;
 
-  const baseTacticalCw =
-    params.zeroDteCallWall && params.zeroDteCallWall > 0
+  // 5B: Hybrid Zero-Proxy — live structural walls are ONLY active when real chain walls exist.
+  // Zero fabricated ±0.8% walls or zeroGamma = flowVwap/sma34 substitutions.
+  const hasLiveStructuralWalls =
+    params.hasLiveStructuralWalls !== undefined
+      ? Boolean(params.hasLiveStructuralWalls)
+      : Boolean(
+          (params.zeroDteCallWall && params.zeroDteCallWall > 0) ||
+            (params.zeroDtePutWall && params.zeroDtePutWall > 0) ||
+            (callWall > 0 && putWall > 0 && zeroGamma > 0)
+        );
+  const chainMode: ChainMode = hasLiveStructuralWalls ? "LIVE_GEX" : "NO_LIVE_CHAIN";
+  const noLiveChain = !hasLiveStructuralWalls;
+
+  const baseTacticalCw = !hasLiveStructuralWalls
+    ? 0
+    : params.zeroDteCallWall && params.zeroDteCallWall > 0
       ? params.zeroDteCallWall
       : callWall > 0 && Math.abs(callWall - spotPrice) / spotPrice <= 0.025
         ? callWall
-        : dailyExpectedMove?.high && dailyExpectedMove.high > spotPrice
-          ? dailyExpectedMove.high
-          : Number((spotPrice * 1.008).toFixed(2));
+        : 0;
   const tacticalCw =
+    hasLiveStructuralWalls &&
     filteredKing &&
     filteredKing > baseTacticalCw &&
     (filteredKing - spotPrice) / spotPrice <= 0.015
       ? filteredKing
       : baseTacticalCw;
 
-  const rawTacticalPw =
-    params.zeroDtePutWall && params.zeroDtePutWall > 0
+  const tacticalPw = !hasLiveStructuralWalls
+    ? 0
+    : params.zeroDtePutWall && params.zeroDtePutWall > 0
       ? params.zeroDtePutWall
       : putWall > 0 && Math.abs(spotPrice - putWall) / spotPrice <= 0.025
         ? putWall
-        : dailyExpectedMove?.low && dailyExpectedMove.low < spotPrice
-          ? dailyExpectedMove.low
-          : Number((spotPrice * 0.992).toFixed(2));
-
-  const emPctForPw =
-    dailyExpectedMove?.low && dailyExpectedMove.low > 0 && dailyExpectedMove.low < spotPrice
-      ? (spotPrice - dailyExpectedMove.low) / spotPrice
-      : 0;
-  const maxPwDistPct = Math.max(0.0095, emPctForPw * 1.1);
-  const tacticalPw =
-    rawTacticalPw > 0 && (spotPrice - rawTacticalPw) / spotPrice > maxPwDistPct
-      ? dailyExpectedMove?.low &&
-        dailyExpectedMove.low < spotPrice &&
-        (spotPrice - dailyExpectedMove.low) / spotPrice <= Math.max(0.01, emPctForPw * 1.1)
-        ? Number(dailyExpectedMove.low.toFixed(2))
-        : Number((spotPrice * 0.9935).toFixed(2))
-      : rawTacticalPw;
+        : 0;
 
   const flowSnap = latest5mCandle?.flowSnapshot ?? null;
   updateFlowTriggerTracker(store, normalizedTicker, latest5mCandle, nowTs);
@@ -359,11 +371,14 @@ export function evaluateBtoCandidateSetup(input: {
   const barBody = latest5mCandle ? latest5mCandle.close - latest5mCandle.open : 0;
   const minOpposingWallClearance =
     spotPrice >= 400 ? Math.max(2.25, spotPrice * 0.0032) : spotPrice * 0.0032;
-  const candidatePutWallsBelow = [params.zeroDtePutWall, params.putWall, tacticalPw].filter(
-    (w): w is number => typeof w === "number" && Number.isFinite(w) && w > 0 && w < spotPrice
-  );
-  const opposingPutWall =
-    candidatePutWallsBelow.length > 0
+  const candidatePutWallsBelow = hasLiveStructuralWalls
+    ? [params.zeroDtePutWall, params.putWall, tacticalPw].filter(
+        (w): w is number => typeof w === "number" && Number.isFinite(w) && w > 0 && w < spotPrice
+      )
+    : [];
+  const opposingPutWall = !hasLiveStructuralWalls
+    ? 0
+    : candidatePutWallsBelow.length > 0
       ? Math.max(...candidatePutWallsBelow)
       : params.zeroDtePutWall && params.zeroDtePutWall > 0 && params.zeroDtePutWall <= spotPrice * 1.005
         ? params.zeroDtePutWall
@@ -372,11 +387,14 @@ export function evaluateBtoCandidateSetup(input: {
           : putWall > 0
             ? putWall
             : 0;
-  const candidateCallWallsAbove = [params.zeroDteCallWall, params.callWall, tacticalCw].filter(
-    (w): w is number => typeof w === "number" && Number.isFinite(w) && w > spotPrice
-  );
-  const opposingCallWall =
-    candidateCallWallsAbove.length > 0
+  const candidateCallWallsAbove = hasLiveStructuralWalls
+    ? [params.zeroDteCallWall, params.callWall, tacticalCw].filter(
+        (w): w is number => typeof w === "number" && Number.isFinite(w) && w > spotPrice
+      )
+    : [];
+  const opposingCallWall = !hasLiveStructuralWalls
+    ? 0
+    : candidateCallWallsAbove.length > 0
       ? Math.min(...candidateCallWallsAbove)
       : params.zeroDteCallWall && params.zeroDteCallWall > 0 && params.zeroDteCallWall >= spotPrice * 0.995
         ? params.zeroDteCallWall
@@ -406,12 +424,13 @@ export function evaluateBtoCandidateSetup(input: {
     hasDecisiveCallBreakout ||
     (spotPrice <= opposingCallWall && opposingCallWall - spotPrice >= minOpposingWallClearance);
   const effectiveZeroGamma =
-    zeroGamma > 0
-      ? zeroGamma
-      : Math.max(effectiveFlowVwap, effectiveSma34);
+    hasLiveStructuralWalls && zeroGamma > 0 ? zeroGamma : 0;
   const resolvedNetGex =
-    typeof params.netGex === "number" && Number.isFinite(params.netGex) ? params.netGex : undefined;
+    hasLiveStructuralWalls && typeof params.netGex === "number" && Number.isFinite(params.netGex)
+      ? params.netGex
+      : undefined;
   const isPositiveGammaRegime =
+    hasLiveStructuralWalls &&
     effectiveZeroGamma > 0 &&
     spotPrice > effectiveZeroGamma &&
     (resolvedNetGex !== undefined
@@ -508,16 +527,16 @@ export function evaluateBtoCandidateSetup(input: {
     (rallyFromSessionOpen > maxUnreclaimedSessionMove && !testedFlowVwapBullPullback);
   const minZeroGammaClearance = Math.max(minOpposingWallClearance, entryAtr5m * 0.75);
 
-  // SETUP 1A: Bearish Zero-Gamma Flush [BTO PUT]
+  // SETUP 1A: Bearish Zero-Gamma Flush [BTO PUT] (requires live structural walls)
   if (
     !candidateBto &&
+    hasLiveStructuralWalls &&
     isOpeningHour &&
     effectiveZeroGamma > 0 &&
     spotPrice < effectiveZeroGamma &&
     spotPrice < effectiveFlowVwap &&
     spotPrice < effectiveSma34 &&
     isShortGammaOrRedFlux &&
-    divergence5m !== "BULL" &&
     hasAdequatePutRoomToWall &&
     !isFluxExhausted &&
     !hasBullishWickRejection
@@ -563,34 +582,25 @@ export function evaluateBtoCandidateSetup(input: {
     }
   }
 
-  // SETUP 1B: Dynamic LOD Put Wall, King Node & Flux-Extremity Reclaim [BTO CALL]
-  const isMiddayReclaimWindow = etTotalMinutes >= 600 && etTotalMinutes <= sessionBounds.entryCutoffMins;
+  // SETUP 1B: Dynamic LOD Put Wall, King Node & Flux-Extremity Reclaim [BTO CALL] (requires live structural walls)
+  const isMiddayReclaimWindow =
+    etTotalMinutes >= 600 &&
+    etTotalMinutes < MORNING_ENTRY_CUTOFF_EXCLUSIVE_MINS &&
+    etTotalMinutes <= sessionBounds.entryCutoffMins;
   const fallbackAllExpKing = params.allExpKing ?? kingNode?.allExpKing ?? 0;
-  const activeKingNode = (filteredKing && filteredKing > 0) ? filteredKing : (fallbackAllExpKing > 0 ? Number(fallbackAllExpKing) : 0);
-  const tacticalBookCenter = (activeKingNode > 0 && Math.abs(activeKingNode - spotPrice) / spotPrice <= 0.012)
-    ? activeKingNode
-    : (tacticalPw > 0 && tacticalCw > tacticalPw)
-      ? Number(((tacticalCw + tacticalPw) / 2).toFixed(2))
-      : effectiveSma34;
-  const observedBookCenter =
-    typeof bookCenter === "number" && Number.isFinite(bookCenter) && bookCenter > 0
-      ? bookCenter
-      : tacticalBookCenter;
-  if (observedBookCenter > 0) {
-    const histMap = { ...(store.bookCenterHistoryByTicker || {}) };
-    const tsMap = { ...(store.bookCenterLastTsByTicker || {}) };
-    const prevHist = [...(histMap[normalizedTicker] || [])];
-    const barTsVal = latest5mCandle?.timestamp ?? 0;
-    if (barTsVal > 0 && tsMap[normalizedTicker] === barTsVal && prevHist.length > 0) {
-      prevHist[prevHist.length - 1] = observedBookCenter;
-    } else {
-      prevHist.push(observedBookCenter);
-      if (barTsVal > 0) tsMap[normalizedTicker] = barTsVal;
-    }
-    histMap[normalizedTicker] = prevHist.slice(-6);
-    store.bookCenterHistoryByTicker = histMap;
-    store.bookCenterLastTsByTicker = tsMap;
-  }
+  const activeKingNode =
+    hasLiveStructuralWalls && filteredKing && filteredKing > 0
+      ? filteredKing
+      : hasLiveStructuralWalls && fallbackAllExpKing > 0
+        ? Number(fallbackAllExpKing)
+        : 0;
+  const tacticalBookCenter =
+    hasLiveStructuralWalls && activeKingNode > 0 && Math.abs(activeKingNode - spotPrice) / spotPrice <= 0.012
+      ? activeKingNode
+      : hasLiveStructuralWalls && tacticalPw > 0 && tacticalCw > tacticalPw
+        ? Number(((tacticalCw + tacticalPw) / 2).toFixed(2))
+        : 0;
+  void bookCenter;
 
   const recent5mLow = latest5mCandle ? Math.min(latest5mCandle.low, latest5mCandle.prevLow ?? latest5mCandle.low, spotPrice) : spotPrice;
   const recent5mHigh = latest5mCandle ? Math.max(latest5mCandle.high, latest5mCandle.prevHigh ?? latest5mCandle.high, spotPrice) : spotPrice;
@@ -609,6 +619,7 @@ export function evaluateBtoCandidateSetup(input: {
 
   if (
     !candidateBto &&
+    hasLiveStructuralWalls &&
     isMiddayReclaimWindow &&
     testedPutWallOrKingOrFlux &&
     reclaimedKingOrSma &&
@@ -637,8 +648,9 @@ export function evaluateBtoCandidateSetup(input: {
     }
   }
 
-  // SETUP 1C: Zero-Gamma Flip & Boundary Flux Reclaim [BTO CALL]
+  // SETUP 1C: Zero-Gamma Flip & Boundary Flux Reclaim [BTO CALL] (requires live structural walls)
   const reclaimedZeroGammaAndVwap =
+    hasLiveStructuralWalls &&
     effectiveZeroGamma > 0 &&
     spotPrice > effectiveZeroGamma &&
     spotPrice > effectiveFlowVwap &&
@@ -647,6 +659,7 @@ export function evaluateBtoCandidateSetup(input: {
     currentChi >= 0.48 || currentNetFlux > 0 || currentPe >= 0.40 || tickerMacroRegime === "CALL";
   if (
     !candidateBto &&
+    hasLiveStructuralWalls &&
     isMiddayReclaimWindow &&
     (!isPositiveGammaRegime || Math.abs(currentPe) >= 1.5) &&
     reclaimedZeroGammaAndVwap &&
@@ -762,13 +775,12 @@ export function evaluateBtoCandidateSetup(input: {
       }
     } else if (
       (!isPositiveGammaRegime || Math.abs(currentPe) >= 1.5) &&
-      currentChi >= 0.60 &&
-      currentPe >= 1.25 &&
+      currentChi >= 0.56 &&
+      currentPe >= 1.0 &&
       currentNetFlux > 0 &&
-      divergence5m !== "BEAR" &&
       hasAdequateCallRoomToWall &&
       !isAdvectionBreakoutExhausted &&
-      (effectiveZeroGamma <= spotPrice || effectiveZeroGamma - spotPrice >= minZeroGammaClearance) &&
+      (effectiveZeroGamma <= 0 || effectiveZeroGamma <= spotPrice || effectiveZeroGamma - spotPrice >= minZeroGammaClearance) &&
       spotPrice > flowSnap.flowVwap &&
       latest5mCandle.close > latest5mCandle.sma34 &&
       latest5mCandle.close > latest5mCandle.open &&
@@ -806,10 +818,9 @@ export function evaluateBtoCandidateSetup(input: {
       }
     } else if (
       (!isPositiveGammaRegime || Math.abs(currentPe) >= 1.5) &&
-      currentChi <= 0.40 &&
-      currentPe <= -1.25 &&
+      currentChi <= 0.44 &&
+      currentPe <= -1.0 &&
       currentNetFlux < 0 &&
-      divergence5m !== "BULL" &&
       hasAdequatePutRoomToWall &&
       !isAdvectionBreakdownExhausted &&
       (effectiveZeroGamma <= 0 || effectiveZeroGamma >= spotPrice || spotPrice - effectiveZeroGamma >= minZeroGammaClearance) &&
@@ -851,41 +862,29 @@ export function evaluateBtoCandidateSetup(input: {
     }
   }
 
-  // SETUP 2: Support Bounce / Bullish Reversal
-  const putBounceRef =
-    dailyExpectedMove?.low &&
-    dailyExpectedMove.low > 0 &&
-    dailyExpectedMove.low > tacticalPw &&
-    Math.abs(spotPrice - dailyExpectedMove.low) / spotPrice <= 0.015
-      ? Number(dailyExpectedMove.low.toFixed(2))
-      : tacticalPw > 0
-        ? tacticalPw
-        : Number((spotPrice * 0.992).toFixed(2));
+  // SETUP 2: Support Bounce / Bullish Reversal (requires live structural walls — zero fabricated ±0.8% proxy)
+  const putBounceRef = hasLiveStructuralWalls && tacticalPw > 0 ? tacticalPw : 0;
 
   const isTestingPutBounce =
+    hasLiveStructuralWalls &&
     putBounceRef > 0 &&
     spotPrice >= putBounceRef * 0.998 &&
     spotPrice <= putBounceRef * 1.0025 &&
     (!latest5mCandle || latest5mCandle.low <= putBounceRef * 1.0012);
 
-  const deltaChi6 = typeof flowSnap?.deltaChi6Bar === "number" ? flowSnap.deltaChi6Bar : 0;
-  const deltaImpulseChi6 = typeof flowSnap?.deltaImpulseChi6Bar === "number" ? flowSnap.deltaImpulseChi6Bar : 0;
-  const deltaFlux6 = typeof flowSnap?.deltaNetFlux6Bar === "number" ? flowSnap.deltaNetFlux6Bar : 0;
-  const impChi = typeof flowSnap?.impulseChi === "number" ? flowSnap.impulseChi : currentChi;
-  const impPe = typeof flowSnap?.impulsePeclet === "number" ? flowSnap.impulsePeclet : currentPe;
   const minus1Sigma =
     flowSnap && typeof flowSnap.lower1Sigma === "number" && flowSnap.lower1Sigma > 0 ? flowSnap.lower1Sigma : 0;
   const plus1Sigma =
     flowSnap && typeof flowSnap.upper1Sigma === "number" && flowSnap.upper1Sigma > 0 ? flowSnap.upper1Sigma : 0;
   const testedPutWallOrMinus1Sigma =
-    (tacticalPw > 0 && Math.abs(recent5mLow - tacticalPw) / tacticalPw <= 0.0035) ||
+    (hasLiveStructuralWalls && tacticalPw > 0 && Math.abs(recent5mLow - tacticalPw) / tacticalPw <= 0.0035) ||
     (minus1Sigma > 0 &&
       (Math.abs(recent5mLow - minus1Sigma) / minus1Sigma <= 0.0035 ||
         (recent5mLow <= minus1Sigma && spotPrice >= minus1Sigma * 0.9985))) ||
     flowSnap?.bandSignal === "LOWER_1S_BOUNCE" ||
     flowSnap?.bandSignal === "LOWER_2S_BOUNCE";
   const testedCallWallOrPlus1Sigma =
-    (tacticalCw > 0 && Math.abs(recent5mHigh - tacticalCw) / tacticalCw <= 0.0035) ||
+    (hasLiveStructuralWalls && tacticalCw > 0 && Math.abs(recent5mHigh - tacticalCw) / tacticalCw <= 0.0035) ||
     (plus1Sigma > 0 &&
       (Math.abs(recent5mHigh - plus1Sigma) / plus1Sigma <= 0.0035 ||
         (recent5mHigh >= plus1Sigma && spotPrice <= plus1Sigma * 1.0015))) ||
@@ -894,14 +893,14 @@ export function evaluateBtoCandidateSetup(input: {
   const reclaimedSmaAndVwapOrCenter = Boolean(
     latest5mCandle &&
       latest5mCandle.close > latest5mCandle.open &&
-      ((spotPrice >= effectiveSma34 || spotPrice >= effectiveFlowVwap) ||
-        (tacticalBookCenter > 0 && spotPrice >= tacticalBookCenter))
+      spotPrice >= effectiveSma34 &&
+      spotPrice >= effectiveFlowVwap
   );
   const lostSmaAndVwapOrCenter = Boolean(
     latest5mCandle &&
       latest5mCandle.close < latest5mCandle.open &&
-      ((spotPrice <= effectiveSma34 || spotPrice <= effectiveFlowVwap) ||
-        (tacticalBookCenter > 0 && spotPrice <= tacticalBookCenter))
+      spotPrice <= effectiveSma34 &&
+      spotPrice <= effectiveFlowVwap
   );
   const leg2CallUpperCeiling = Math.max(
     effectiveZeroGamma > spotPrice ? effectiveZeroGamma : 0,
@@ -922,95 +921,64 @@ export function evaluateBtoCandidateSetup(input: {
     effectiveZeroGamma > 0 && effectiveZeroGamma < spotPrice ? spotPrice - effectiveZeroGamma : 0,
     tacticalPw > 0 && tacticalPw < spotPrice ? spotPrice - tacticalPw : 0
   );
-  const hasBullImpulseReclaim = Boolean(
-    !isOpeningRange &&
-    etTotalMinutes >= 630 &&
-    divergence5m !== "BEAR" &&
-    impChi >= 0.60 &&
-    (deltaChi6 >= 0.03 || deltaImpulseChi6 >= 0.06 || deltaFlux6 > 0 || spotPrice >= effectiveFlowVwap || spotPrice >= effectiveSma34) &&
-    (deltaFlux6 > 0 || impPe >= 0.40 || spotPrice >= effectiveFlowVwap || spotPrice >= effectiveSma34) &&
-    barBody <= maxSignalBarBody &&
-    (!isPhase2ReclaimWindow || (isShakeoutRecoveryWindow && leg2CallRoom >= Math.max(2.25, entryMetrics.minWallRoom)) || (testedPutWallOrMinus1Sigma && leg2CallRoom >= entryMetrics.minWallRoom)) &&
-    (divergence5m === "BULL" ||
-      divergence30m === "BULL" ||
-      reclaimedSmaAndVwapOrCenter ||
-      (latest5mCandle &&
-        latest5mCandle.close > latest5mCandle.open &&
-        (latest5mCandle.close >= latest5mCandle.sma34 ||
-          (flowSnap && typeof flowSnap.flowVwap === "number" && latest5mCandle.close >= flowSnap.flowVwap))))
+  // 8A: Causal SMA34 + FlowVWAP trend reclaim/rejection (anti-predictive impulseChi/impulsePeclet/6-bar deltas/mtfDiv5m purged)
+  const hasBullTrendReclaim = Boolean(
+    latest5mCandle &&
+      latest5mCandle.close > latest5mCandle.open &&
+      spotPrice > effectiveFlowVwap &&
+      spotPrice > effectiveSma34 &&
+      testedFlowVwapBullPullback &&
+      currentChi >= 0.52 &&
+      currentNetFlux >= 0 &&
+      barBody <= maxSignalBarBody * 1.25
   );
-  const hasBearImpulseRejection = Boolean(
-    !isOpeningRange &&
-    etTotalMinutes >= 630 &&
-    divergence5m !== "BULL" &&
-    impChi <= 0.40 &&
-    (deltaChi6 <= -0.03 || deltaImpulseChi6 <= -0.06 || deltaFlux6 < 0 || spotPrice <= effectiveFlowVwap || spotPrice <= effectiveSma34) &&
-    (deltaFlux6 < 0 || impPe <= -0.40 || spotPrice <= effectiveFlowVwap || spotPrice <= effectiveSma34) &&
-    -barBody <= maxSignalBarBody &&
-    (!isPhase2ReclaimWindow || (isShakeoutRecoveryWindow && leg2PutRoom >= Math.max(2.25, entryMetrics.minWallRoom)) || (testedCallWallOrPlus1Sigma && leg2PutRoom >= entryMetrics.minWallRoom)) &&
-    (divergence5m === "BEAR" ||
-      divergence30m === "BEAR" ||
-      lostSmaAndVwapOrCenter ||
-      (latest5mCandle &&
-        latest5mCandle.close < latest5mCandle.open &&
-        (latest5mCandle.close <= latest5mCandle.sma34 ||
-          (flowSnap && typeof flowSnap.flowVwap === "number" && latest5mCandle.close <= flowSnap.flowVwap))))
+  const hasBearTrendRejection = Boolean(
+    latest5mCandle &&
+      latest5mCandle.close < latest5mCandle.open &&
+      spotPrice < effectiveFlowVwap &&
+      spotPrice < effectiveSma34 &&
+      testedFlowVwapBearPullback &&
+      currentChi <= 0.48 &&
+      currentNetFlux <= 0 &&
+      -barBody <= maxSignalBarBody * 1.25
   );
   const hasPositiveGammaPutSweepBounce = Boolean(
+    hasLiveStructuralWalls &&
     !isOpeningRange &&
     isPositiveGammaRegime &&
     Math.abs(currentPe) < 1.5 &&
     testedPutWallOrMinus1Sigma &&
-    divergence5m === "BULL" &&
     spotPrice >= effectiveFlowVwap &&
     latest5mCandle &&
     latest5mCandle.close >= latest5mCandle.sma34
   );
   const hasPositiveGammaCallSweepReject = Boolean(
+    hasLiveStructuralWalls &&
     !isOpeningRange &&
     isPositiveGammaRegime &&
     Math.abs(currentPe) < 1.5 &&
     testedCallWallOrPlus1Sigma &&
-    divergence5m === "BEAR" &&
     spotPrice <= effectiveFlowVwap &&
     latest5mCandle &&
     latest5mCandle.close <= latest5mCandle.sma34
   );
-  const hasConfirmedAdvectionReclaim = Boolean(
-    !isOpeningRange &&
-      etTotalMinutes >= 585 &&
-      spotPrice > effectiveFlowVwap &&
-      spotPrice > effectiveSma34 &&
-      (impChi >= 0.72 || (Math.max(currentChi, impChi) >= 0.65 && impChi >= 0.65)) &&
-      impPe >= 1.8 &&
-      currentNetFlux > 0 &&
-      deltaFlux6 >= 0 &&
-      barBody > 0 &&
-      barBody <= maxSignalBarBody * 1.35
-  );
+  // 8A: Strict Counter-Trend CALL Firewall (ZERO bypasses via hasBullImpulseReclaim!)
   const isCounterTrendCallBlocked = Boolean(
-    !hasBullImpulseReclaim &&
-    !hasConfirmedAdvectionReclaim &&
-    !hasPositiveGammaPutSweepBounce && (
-    (zeroGamma > 0 && spotPrice < zeroGamma) ||
-    (flowSnap && typeof flowSnap.flowVwap === "number" && spotPrice < flowSnap.flowVwap) ||
-    (latest5mCandle && typeof latest5mCandle.sma34 === "number" && spotPrice < latest5mCandle.sma34) ||
+    (effectiveZeroGamma > 0 && spotPrice < effectiveZeroGamma) ||
+    (effectiveFlowVwap > 0 && spotPrice < effectiveFlowVwap) ||
+    (effectiveSma34 > 0 && spotPrice < effectiveSma34) ||
     currentChi < 0.50 ||
     tickerMacroRegime === "PUT" ||
-    isOpeningNegativeGamma ||
-    (isOpeningRange && (currentChi < 0.50 || isOpeningNegativeGamma)))
+    isOpeningNegativeGamma
   );
 
   const isBullConfirmation =
     !isCounterTrendCallBlocked &&
-    (divergence5m === "BULL" ||
-      divergence30m === "BULL" ||
-      Boolean(
-        latest5mCandle &&
-          latest5mCandle.close > latest5mCandle.open &&
-          (latest5mCandle.close >= latest5mCandle.sma34 ||
-            latest5mCandle.close >= putBounceRef * 1.0008)
-      ));
+    Boolean(
+      latest5mCandle &&
+        latest5mCandle.close > latest5mCandle.open &&
+        latest5mCandle.close >= latest5mCandle.sma34
+    );
 
   if (!candidateBto && isTestingPutBounce && isBullConfirmation && hasAdequateCallRoomToWall) {
     const target2 =
@@ -1020,7 +988,7 @@ export function evaluateBtoCandidateSetup(input: {
           ? tacticalCw
           : dailyExpectedMove?.high && dailyExpectedMove.high > spotPrice
             ? Number(dailyExpectedMove.high.toFixed(2))
-            : Number((spotPrice * 1.008).toFixed(2));
+            : Number((spotPrice + entryMetrics.minWallRoom * 2.0).toFixed(2));
 
     const structuralFloor = Math.min(putBounceRef, latest5mCandle?.low ?? putBounceRef);
     const rawStop = Number((structuralFloor - spotPrice * 0.0006).toFixed(2));
@@ -1049,9 +1017,10 @@ export function evaluateBtoCandidateSetup(input: {
     }
   }
 
-  // Morning Bullish King Magnet Pull (09:35 - 11:00 ET)
+  // Morning Bullish King Magnet Pull (09:35 - 11:00 ET, requires live structural walls)
   if (
     !candidateBto &&
+    hasLiveStructuralWalls &&
     etTotalMinutes >= sessionBounds.entryStartMins &&
     etTotalMinutes <= Math.min(660, sessionBounds.entryCutoffMins) &&
     hasAdequateCallRoomToWall &&
@@ -1077,48 +1046,32 @@ export function evaluateBtoCandidateSetup(input: {
     }
   }
 
-  // SETUP 2B: Resistance Rejection / Bearish Reversal
+  // SETUP 2B: Resistance Rejection / Bearish Reversal (requires live structural walls)
   const prevClosedTrade = lastClosed;
-  const tickerClosedHistory = (store.closedPositions || []).filter((p) => p.ticker === normalizedTicker);
+  const tickerClosedHistory = (store.closedPositions || []).filter(
+    (p) => p.originBackfill !== true && p.ticker === normalizedTicker
+  );
   const callClosedCountToday = tickerClosedHistory.filter((p) => p.contractType === "CALL").length;
   const putClosedCountToday = tickerClosedHistory.filter((p) => p.contractType === "PUT").length;
   const isWinningTrendContinuation = Boolean(
     prevClosedTrade &&
-      sameTickerClosedCount >= 1 &&
-      sameTickerClosedCount < 4 &&
+      sameTickerClosedCount === 1 &&
       typeof prevClosedTrade.pnlOptionPct === "number" &&
-      prevClosedTrade.pnlOptionPct >= 25 &&
-      !/WALL/i.test(prevClosedTrade.exitReason || "") &&
+      (prevClosedTrade.pnlOptionPct >= 10 || prevClosedTrade.pnlOptionPct / 45 >= 0.25) &&
       typeof prevClosedTrade.closedTs === "number" &&
       nowTs - prevClosedTrade.closedTs >= 900 &&
-      etTotalMinutes >= 630 &&
-      !isPositiveGammaRegime &&
-      !(callClosedCountToday >= 1 && putClosedCountToday >= 1) &&
-      Math.abs(impPe) >= 1.8 &&
       (prevClosedTrade.contractType === "PUT"
         ? putClosedCountToday < 2 &&
-          impChi <= 0.35 &&
           spotPrice < effectiveFlowVwap &&
           spotPrice < effectiveSma34 &&
-          (!prevClosedTrade.closedSpotPrice || spotPrice < prevClosedTrade.closedSpotPrice) &&
           (effectiveZeroGamma <= 0 || spotPrice < effectiveZeroGamma)
         : callClosedCountToday < 2 &&
-          impChi >= 0.65 &&
           spotPrice > effectiveFlowVwap &&
           spotPrice > effectiveSma34 &&
-          (!prevClosedTrade.closedSpotPrice || spotPrice > prevClosedTrade.closedSpotPrice) &&
           (effectiveZeroGamma <= 0 || spotPrice > effectiveZeroGamma))
   );
-  if (!candidateBto) {
-    const baseCallRejectRef =
-      dailyExpectedMove?.high &&
-      dailyExpectedMove.high > 0 &&
-      dailyExpectedMove.high < tacticalCw &&
-      Math.abs(dailyExpectedMove.high - spotPrice) / spotPrice <= 0.015
-        ? Number(dailyExpectedMove.high.toFixed(2))
-        : tacticalCw > 0
-          ? tacticalCw
-          : Number((spotPrice * 1.008).toFixed(2));
+  if (!candidateBto && hasLiveStructuralWalls && tacticalCw > 0) {
+    const baseCallRejectRef = tacticalCw;
     const callRejectRef =
       filteredKing &&
       filteredKing >= baseCallRejectRef &&
@@ -1141,24 +1094,21 @@ export function evaluateBtoCandidateSetup(input: {
       latest5mCandle.close <= latest5mCandle.sma34;
 
     const isBullishRegimeLocked =
-      !hasBearImpulseRejection &&
+      !hasBearTrendRejection &&
       !hasPositiveGammaCallSweepReject &&
       Boolean(
         (filteredKing && filteredKing > spotPrice && latest5mCandle && latest5mCandle.close >= latest5mCandle.sma34) ||
-        (latest5mCandle && latest5mCandle.close > latest5mCandle.sma34 && divergence5m === "BULL") ||
         currentChi >= 0.55
       );
 
     const isBearConfirmation =
       !isBullishRegimeLocked &&
       isConfirmedBelowSmaWhenPinned &&
-      (divergence5m === "BEAR" ||
-        divergence30m === "BEAR" ||
-        Boolean(
-          latest5mCandle &&
-            latest5mCandle.close < latest5mCandle.open &&
-            latest5mCandle.close <= latest5mCandle.sma34
-        ));
+      Boolean(
+        latest5mCandle &&
+          latest5mCandle.close < latest5mCandle.open &&
+          latest5mCandle.close <= latest5mCandle.sma34
+      );
 
     if (isTestingCallReject && isBearConfirmation && hasAdequatePutRoomToWall) {
       const target2 =
@@ -1196,12 +1146,11 @@ export function evaluateBtoCandidateSetup(input: {
     }
   }
 
-  // SETUP 3: Zero-Gamma Volatility Breakout
-  if (!candidateBto && zeroGamma > 0) {
+  // SETUP 3: Zero-Gamma Volatility Breakout (requires live structural walls)
+  if (!candidateBto && hasLiveStructuralWalls && effectiveZeroGamma > 0) {
     if (
-      prevSpotPrice <= zeroGamma &&
-      spotPrice > zeroGamma &&
-      divergence5m !== "BEAR" &&
+      prevSpotPrice <= effectiveZeroGamma &&
+      spotPrice > effectiveZeroGamma &&
       hasAdequateCallRoomToWall &&
       latest5mCandle &&
       latest5mCandle.close > latest5mCandle.sma34 &&
@@ -1231,9 +1180,8 @@ export function evaluateBtoCandidateSetup(input: {
         }
       }
     } else if (
-      (prevSpotPrice >= zeroGamma || isOpeningHour) &&
-      spotPrice < zeroGamma &&
-      divergence5m !== "BULL" &&
+      (prevSpotPrice >= effectiveZeroGamma || isOpeningHour) &&
+      spotPrice < effectiveZeroGamma &&
       hasAdequatePutRoomToWall &&
       latest5mCandle &&
       latest5mCandle.close < latest5mCandle.sma34 &&
@@ -1282,7 +1230,7 @@ export function evaluateBtoCandidateSetup(input: {
       ? tacticalKingStrike
       : allExpKingStrike;
 
-  if (!candidateBto && activeKingMagnet > 0) {
+  if (!candidateBto && hasLiveStructuralWalls && activeKingMagnet > 0) {
     const isTacticalMagnet = activeKingMagnet === tacticalKingStrike;
     const kingStrength = kingNode?.kingStrength ?? 55;
     const isContested = Boolean(kingNode?.isContested);
@@ -1352,31 +1300,31 @@ export function evaluateBtoCandidateSetup(input: {
     }
   }
 
-  // UNIVERSAL OPEN-SESSION & COUNTER-TREND CALL FIREWALL
-  if (candidateBto && candidateBto.contractType === "CALL" && isCounterTrendCallBlocked) {
-    console.warn(
-      `[FIREWALL] Universally blocked Counter-Trend CALL candidate "${candidateBto.setupName}" at $${spotPrice.toFixed(2)} ` +
-      `(OpeningRange: ${isOpeningRange}, χ: ${(currentChi * 100).toFixed(0)}%, ZG: ${zeroGamma}, PriorClose: ${priorCloseRef}).`
-    );
-    candidateBto = null;
-  }
-
-  // SETUP 5: Windowed Impulse Flux & Divergence Reclaim [BTO CALL]
+  // SETUP 5: Pure SMA34 + FlowVWAP Trend Pullback / Reclaim [BTO CALL] (works in both LIVE_GEX & NO_LIVE_CHAIN)
+  // Placed BEFORE the Universal Counter-Trend CALL Firewall so ZERO bypass is possible!
   if (
     !candidateBto &&
-    hasBullImpulseReclaim &&
+    hasBullTrendReclaim &&
     fluxZScore <= 0.95 &&
     hasAdequateCallRoomToWall &&
     (tacticalPw > 0 ? spotPrice >= tacticalPw * 0.9965 : true)
   ) {
-    const reclaimFloor = Math.max(spotPrice - entryMetrics.minWallRoom, Math.min(latest5mCandle?.low ?? spotPrice, tacticalPw > 0 && tacticalPw <= spotPrice ? tacticalPw : spotPrice));
-    const stopLoss = Number((Math.min(reclaimFloor - stopWickBuf, spotPrice - Math.max(entryMetrics.minReversalInvalidation, spotPrice * 0.0011))).toFixed(2));
+    const reclaimFloor = Math.max(
+      spotPrice - entryMetrics.minWallRoom,
+      Math.min(latest5mCandle?.low ?? spotPrice, effectiveFlowVwap > 0 ? effectiveFlowVwap : spotPrice)
+    );
+    const stopLoss = Number(
+      Math.min(
+        reclaimFloor - stopWickBuf,
+        spotPrice - Math.max(entryMetrics.minReversalInvalidation, spotPrice * 0.0011)
+      ).toFixed(2)
+    );
     const risk = Math.max(minRiskFloor, spotPrice - stopLoss);
     const activeCallWall = tacticalCw > spotPrice ? tacticalCw : 0;
     const callTargetWall =
       activeCallWall > 0
         ? (callMagnetTarget > spotPrice && callMagnetTarget <= activeCallWall ? callMagnetTarget : activeCallWall)
-        : (callMagnetTarget > spotPrice + entryMetrics.minWallRoom ? callMagnetTarget : Number((spotPrice + risk * 2.5).toFixed(2)));
+        : Number((spotPrice + risk * 2.5).toFixed(2));
     if (callTargetWall - spotPrice >= risk * 1.5 && (activeCallWall === 0 || activeCallWall - spotPrice >= risk * 1.5)) {
       const minT1 = Math.ceil((spotPrice + Math.max(entryMetrics.wallProximityBuffer, risk * 1.5) - 1e-9) * 100) / 100;
       const target1 = Number(Math.min(callTargetWall, minT1).toFixed(2));
@@ -1384,7 +1332,7 @@ export function evaluateBtoCandidateSetup(input: {
       if (target1 > spotPrice && target2 >= target1 && (target1 - spotPrice) / risk >= 1.5 - 1e-6) {
         candidateBto = {
           contractType: "CALL",
-          setupName: "Impulse Flux & Divergence Reclaim [BTO CALL]",
+          setupName: "SMA34 + FlowVWAP Trend Pullback [BTO CALL]",
           stopLossSpot: stopLoss,
           target1Spot: target1,
           target2Spot: target2,
@@ -1393,24 +1341,32 @@ export function evaluateBtoCandidateSetup(input: {
     }
   }
 
-  // SETUP 5B: Windowed Impulse Flux & Divergence Rejection [BTO PUT]
+  // SETUP 5B: Pure SMA34 + FlowVWAP Trend Pullback / Rejection [BTO PUT] (works in both LIVE_GEX & NO_LIVE_CHAIN)
   if (
     !candidateBto &&
-    hasBearImpulseRejection &&
+    hasBearTrendRejection &&
     fluxZScore >= -0.95 &&
     hasAdequatePutRoomToWall &&
     (tacticalCw > 0 ? spotPrice <= tacticalCw * 1.0035 : true)
   ) {
-    const rejectCeil = Math.min(spotPrice + entryMetrics.minWallRoom, Math.max(latest5mCandle?.high ?? spotPrice, tacticalCw > 0 && tacticalCw >= spotPrice ? tacticalCw : spotPrice));
-    const stopLoss = Number((Math.max(rejectCeil + stopWickBuf, spotPrice + Math.max(entryMetrics.minReversalInvalidation, spotPrice * 0.0011))).toFixed(2));
+    const rejectCeil = Math.min(
+      spotPrice + entryMetrics.minWallRoom,
+      Math.max(latest5mCandle?.high ?? spotPrice, effectiveFlowVwap > 0 ? effectiveFlowVwap : spotPrice)
+    );
+    const stopLoss = Number(
+      Math.max(
+        rejectCeil + stopWickBuf,
+        spotPrice + Math.max(entryMetrics.minReversalInvalidation, spotPrice * 0.0011)
+      ).toFixed(2)
+    );
     const risk = Math.max(minRiskFloor, stopLoss - spotPrice);
     const activePutWall = tacticalPw > 0 && tacticalPw < spotPrice ? tacticalPw : 0;
     const putTargetWall =
       activePutWall > 0
-        ? (leg2PutLowerTarget > 0 && leg2PutLowerTarget >= activePutWall && leg2PutLowerTarget < spotPrice ? leg2PutLowerTarget : activePutWall)
-        : (leg2PutLowerTarget > 0 && spotPrice - leg2PutLowerTarget >= entryMetrics.minWallRoom
+        ? (leg2PutLowerTarget > 0 && leg2PutLowerTarget >= activePutWall && leg2PutLowerTarget < spotPrice
             ? leg2PutLowerTarget
-            : Number((spotPrice - risk * 2.5).toFixed(2)));
+            : activePutWall)
+        : Number((spotPrice - risk * 2.5).toFixed(2));
     if (spotPrice - putTargetWall >= risk * 1.5 && (activePutWall === 0 || spotPrice - activePutWall >= risk * 1.5)) {
       const maxT1 = Math.floor((spotPrice - Math.max(entryMetrics.wallProximityBuffer, risk * 1.5) + 1e-9) * 100) / 100;
       const target1 = Number(Math.max(putTargetWall, maxT1).toFixed(2));
@@ -1418,7 +1374,7 @@ export function evaluateBtoCandidateSetup(input: {
       if (target1 < spotPrice && target2 <= target1 && (spotPrice - target1) / risk >= 1.5 - 1e-6) {
         candidateBto = {
           contractType: "PUT",
-          setupName: "Impulse Flux & Divergence Rejection [BTO PUT]",
+          setupName: "SMA34 + FlowVWAP Trend Rejection [BTO PUT]",
           stopLossSpot: stopLoss,
           target1Spot: target1,
           target2Spot: target2,
@@ -1427,27 +1383,32 @@ export function evaluateBtoCandidateSetup(input: {
     }
   }
 
-  // Post-Setup Direction Cap (2C / 2P), Same-Direction Continuation Gate & 30m Opposite-Leg Cooldown
+  // UNIVERSAL OPEN-SESSION & COUNTER-TREND CALL FIREWALL (runs AFTER all setups — ZERO bypass!)
+  if (candidateBto && candidateBto.contractType === "CALL" && isCounterTrendCallBlocked) {
+    console.warn(
+      `[FIREWALL] Universally blocked Counter-Trend CALL candidate "${candidateBto.setupName}" at $${spotPrice.toFixed(2)} ` +
+      `(OpeningRange: ${isOpeningRange}, χ: ${(currentChi * 100).toFixed(0)}%, ZG: ${effectiveZeroGamma}, PriorClose: ${priorCloseRef}).`
+    );
+    candidateBto = null;
+  }
+
+  // Post-Setup Direction Cap (max 2 same-direction legs, zero opposite-direction flips)
   if (candidateBto && sameTickerClosedCount >= 1 && prevClosedTrade) {
     const dirCapHit =
       (candidateBto.contractType === "CALL" && callClosedCountToday >= 2) ||
       (candidateBto.contractType === "PUT" && putClosedCountToday >= 2);
+    const isOppositeDir = candidateBto.contractType !== prevClosedTrade.contractType;
     const sameDirBlocked =
       candidateBto.contractType === prevClosedTrade.contractType &&
       !isShakeoutRecoveryWindow &&
       !isWinningTrendContinuation;
-    const oppDirBeforeCooldown =
-      candidateBto.contractType !== prevClosedTrade.contractType &&
-      (!prevClosedTrade.closedTs ||
-        nowTs - prevClosedTrade.closedTs < 1800 ||
-        etTotalMinutes < 630);
-    if (dirCapHit || sameDirBlocked || oppDirBeforeCooldown) {
+    if (dirCapHit || isOppositeDir || sameDirBlocked) {
       candidateBto = null;
     }
   }
 
-  // Opening Horizon Alignment (09:35-10:00 ET)
-  if (candidateBto && etTotalMinutes < 600) {
+  // Opening Horizon Alignment (09:35-10:00 ET) — pre-10:00 Book Center slope kill switch REMOVED (8A)
+  if (candidateBto && etTotalMinutes < 600 && hasLiveStructuralWalls) {
     const pre1000Check = evaluateOpeningHorizonAlignment({
       etMins: etTotalMinutes,
       direction: candidateBto.contractType,
@@ -1460,30 +1421,19 @@ export function evaluateBtoCandidateSetup(input: {
         kingNode?.allExpKing && kingNode.allExpKing > 0
           ? kingNode.allExpKing
           : kingNode?.strike,
-      bookCenterHistory: store.bookCenterHistoryByTicker?.[normalizedTicker] ?? [],
     });
     if (!pre1000Check.allowed) {
       candidateBto = null;
     }
   }
 
-  // Asymmetric Leg-2 Structural Gating & Anti-Whipsaw Firewall (10:30-cutoff ET, >= 30m cooldown, opposite dir)
+  // Profit-Gated Leg-2 Continuation Gate (aligned with portfolioGovernor)
   if (
     candidateBto &&
     sameTickerClosedCount >= 1 &&
     lastClosed &&
     !(isWinningTrendContinuation && candidateBto.contractType === lastClosed.contractType)
   ) {
-    const effectiveDeltaChi6 =
-      deltaChi6 !== 0
-        ? deltaChi6
-        : deltaImpulseChi6 !== 0
-          ? deltaImpulseChi6
-          : deltaFlux6 > 0
-            ? 0.04
-            : deltaFlux6 < 0
-              ? -0.04
-              : 0;
     const leg2Gate = evaluateLeg2StructuralGate({
       direction: candidateBto.contractType,
       etMins: etTotalMinutes,
@@ -1503,22 +1453,15 @@ export function evaluateBtoCandidateSetup(input: {
       },
       testedPutWallOrMinus1Sigma,
       testedCallWallOrPlus1Sigma,
-      has5mBullDiv: divergence5m === "BULL",
-      has5mBearDiv: divergence5m === "BEAR",
-      impulseChi: impChi,
-      deltaChi6Bar: effectiveDeltaChi6,
-      impulsePeclet: impPe,
+      has5mBullDiv: false,
+      has5mBearDiv: false,
+      impulseChi: currentChi,
+      deltaChi6Bar: 0,
+      impulsePeclet: currentPe,
       ceilingShareChi: currentChi,
       netFluxJ: currentNetFlux,
     });
-    const requiredLeg2Room = isShakeoutRecoveryWindow
-      ? Math.max(2.25, entryMetrics.minWallRoom)
-      : entryMetrics.minWallRoom;
-    const minLeg2RoomOk =
-      candidateBto.contractType === "CALL"
-        ? leg2CallRoom >= requiredLeg2Room
-        : leg2PutRoom >= requiredLeg2Room;
-    if (!leg2Gate.allowed || !minLeg2RoomOk) {
+    if (!leg2Gate.allowed) {
       candidateBto = null;
     }
   }
@@ -1564,17 +1507,19 @@ export function evaluateBtoCandidateSetup(input: {
   if (candidateBto) {
     const candRisk = Math.max(minRiskFloor, Math.abs(spotPrice - candidateBto.stopLossSpot));
     if (candidateBto.contractType === "PUT") {
-      // Strict Flux Polarity Gate: block neutral chop (0.44 < chi < 0.56) and opposing J_net / Pe
-      const fluxBearAligned = currentChi <= 0.44 && currentNetFlux < 0 && currentPe < 0;
-      // Dynamic Opposing-Wall Clearance (>= max(2.25, 0.32% spot) AND >= 2.0R) or decisive close below PW
+      // Non-opposing flux check (removed contradictory cumulative-flux kill gate)
+      const fluxNotOpposingBear = !(currentChi >= 0.65 && currentNetFlux > 0 && currentPe > 0.5);
+      // Dynamic Opposing-Wall Clearance (>= minOpposingWallClearance AND >= 1.5R — removed silent 2.0R inflation)
       const putWallClearanceOk =
+        !hasLiveStructuralWalls ||
         opposingPutWall <= 0 ||
         hasDecisivePutBreakdown ||
         (spotPrice - opposingPutWall >= minOpposingWallClearance &&
-          (spotPrice - opposingPutWall) / candRisk >= 2.0);
+          (spotPrice - opposingPutWall) / candRisk >= 1.5);
       // Post-Put-Wall-Bounce Mid-Range Block (unless rejecting upper resistance or breaking below PW)
       const bouncedPw = store.bouncedPutWalls?.[normalizedTicker];
       const bouncedPutWallRecently =
+        hasLiveStructuralWalls &&
         typeof bouncedPw === "number" &&
         bouncedPw > 0 &&
         Math.abs(bouncedPw - opposingPutWall) <= Math.max(0.5, opposingPutWall * 0.002);
@@ -1586,47 +1531,67 @@ export function evaluateBtoCandidateSetup(input: {
         opposingPutWall > 0 &&
         spotPrice >= opposingPutWall &&
         !isRejectingUpperResist;
-      if (!fluxBearAligned || !putWallClearanceOk || postBouncePutBlocked) {
+      if (!fluxNotOpposingBear || !putWallClearanceOk || postBouncePutBlocked) {
         candidateBto = null;
       }
     } else {
-      const fluxBullAligned = currentChi >= 0.56 && currentNetFlux > 0 && currentPe > 0;
+      const fluxNotOpposingBull = !(currentChi <= 0.35 && currentNetFlux < 0 && currentPe < -0.5);
       const callWallClearanceOk =
+        !hasLiveStructuralWalls ||
         opposingCallWall <= 0 ||
         hasDecisiveCallBreakout ||
         (opposingCallWall - spotPrice >= minOpposingWallClearance &&
-          (opposingCallWall - spotPrice) / candRisk >= 2.0);
-      if (!fluxBullAligned || !callWallClearanceOk) {
+          (opposingCallWall - spotPrice) / candRisk >= 1.5);
+      if (!fluxNotOpposingBull || !callWallClearanceOk) {
         candidateBto = null;
       }
     }
   }
 
-  // Live-Wall Zero-Gamma Gate: only permit Zero-Gamma Flip / Bearish Zero-Gamma Flush
-  // when live option-chain structural walls are active (disable on synthetic proxy levels).
-  if (
-    candidateBto &&
-    params.hasLiveStructuralWalls === false &&
-    /Zero-Gamma|Bearish Open/i.test(candidateBto.setupName)
-  ) {
+  // 5B: Stand aside on ALL wall/GEX-dependent setups when hasLiveStructuralWalls === false;
+  // also respect REQUIRE_LIVE_CHAIN_FOR_LIVE === "true" when not in PAPER_SHADOW mode.
+  if (candidateBto && noLiveChain) {
+    if (
+      /Zero-Gamma|Bearish Open|Put Wall|Call Wall|King Magnet|Support Bounce|Resistance Rejection/i.test(
+        candidateBto.setupName
+      )
+    ) {
+      candidateBto = null;
+    } else if (
+      process.env.REQUIRE_LIVE_CHAIN_FOR_LIVE === "true" &&
+      params.executionMode === "LIVE"
+    ) {
+      candidateBto = null;
+    } else {
+      candidateBto.noLiveChain = true;
+      candidateBto.chainMode = "NO_LIVE_CHAIN";
+    }
+  } else if (candidateBto) {
+    candidateBto.noLiveChain = false;
+    candidateBto.chainMode = "LIVE_GEX";
+  }
+
+  // 3A Morning Window Cutoff: strictly 09:35 <= etMins < 12:00 ET (capped by early-close entryCutoffMins)
+  // Uniform across SPY, QQQ, and IWM with zero < 10:00 ET opening block.
+  const isWithinMorningEntryWindow =
+    etTotalMinutes >= sessionBounds.entryStartMins &&
+    etTotalMinutes < MORNING_ENTRY_CUTOFF_EXCLUSIVE_MINS &&
+    etTotalMinutes <= sessionBounds.entryCutoffMins;
+  if (candidateBto && !isWithinMorningEntryWindow) {
     candidateBto = null;
   }
 
-  // Fresh-Entry Discipline: require entryLag <= 15m since the latest Flow VWAP cross or local 5m turn.
+  // Fresh-Entry Discipline (3A): require entryLag <= 15m strictly since the latest
+  // Flow VWAP polarity cross (vwapCrossBullTs / vwapCrossBearTs), ignoring noisy bar turns.
   if (candidateBto) {
     const explicitLag =
       typeof params.entryLagMins === "number" && Number.isFinite(params.entryLagMins)
         ? params.entryLagMins
         : null;
-    const tracker = store.lastFlowTriggerTsByTicker?.[normalizedTicker];
-    const triggerTs =
-      candidateBto.contractType === "CALL" ? tracker?.bullTs : tracker?.bearTs;
     const computedLagMins =
       explicitLag !== null
         ? explicitLag
-        : typeof triggerTs === "number" && triggerTs > 0
-          ? Math.max(0, Math.round((nowTs - triggerTs) / 60))
-          : 0;
+        : getFlowVwapCrossLagMins(store, normalizedTicker, candidateBto.contractType, nowTs);
     if (computedLagMins > MAX_BTO_ENTRY_LAG_MINS) {
       candidateBto = null;
     }
@@ -1730,5 +1695,8 @@ export function evaluateBtoCandidateSetup(input: {
     flowSnap,
     entryMetrics,
     entryAtr5m,
+    hasLiveStructuralWalls,
+    chainMode,
+    noLiveChain,
   };
 }

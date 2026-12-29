@@ -176,6 +176,8 @@ export interface OptionsAnalyticsPayload {
   cacheAgeSec?: number;
   cboeSpotPrice?: number;
   spotLagDollars?: number;
+  spotLagPct?: number;
+  hasLiveStructuralWalls?: boolean;
 }
 
 export const normPDF = (x: number): number =>
@@ -1224,9 +1226,9 @@ export function computeOptionsAnalytics(params: {
   ) => {
     const targetIsoSet = new Set(targetCols.map((c) => c.isoDate));
 
-    let bestCwStrike = safeSpot + detectedStep * 5;
+    let bestCwStrike = 0;
     let bestCwGamma = 0;
-    let bestPwStrike = safeSpot - detectedStep * 5;
+    let bestPwStrike = 0;
     let bestPwGamma = 0;
 
     for (const row of computedRowsAsc) {
@@ -1395,6 +1397,13 @@ export function computeOptionsAnalytics(params: {
 
   // Sort strikes descending (highest strike at top of heatmap)
   const strikesDesc = [...computedRowsAsc].sort((a, b) => b.strike - a.strike);
+  const hasLiveStructuralWalls = Boolean(
+    validContracts.length > 0 &&
+    hasLiveGamma &&
+    allLevels.callWall > 0 &&
+    allLevels.putWall > 0 &&
+    allLevels.callWall > allLevels.putWall
+  );
 
   return {
     ticker,
@@ -1452,6 +1461,7 @@ export function computeOptionsAnalytics(params: {
     kingByFilter,
     expirations,
     strikes: strikesDesc,
+    hasLiveStructuralWalls,
   };
 }
 
@@ -1465,11 +1475,14 @@ export interface TacticalStructuralLevels {
   dailyExpectedMove: { low: number; high: number } | null;
   netGexMillions: number;
   netVexMillions: number;
+  hasLiveStructuralWalls: boolean;
+  spotLagPct?: number;
 }
 
 /**
  * Shared tactical dealer-wall extractor used by both UI analytics and the live daemon
  * so multi-ticker execution evaluates against exact live GEX/VEX walls and Expected Move.
+ * Zero fabricated ±0.8% proxy walls when live chain walls are absent.
  */
 export function deriveTacticalStructuralLevels(
   payload: OptionsAnalyticsPayload
@@ -1489,8 +1502,9 @@ export function deriveTacticalStructuralLevels(
       : gammaLevels.callWall > 0 &&
           Math.abs(gammaLevels.callWall - payload.spotPrice) / Math.max(1, payload.spotPrice) < 0.025
         ? gammaLevels.callWall
-        : Number((payload.spotPrice * 1.008).toFixed(2));
+        : 0;
   const callWall =
+    baseCallWall > 0 &&
     tacticalKing > baseCallWall &&
     (tacticalKing - payload.spotPrice) / Math.max(1, payload.spotPrice) <= 0.015
       ? tacticalKing
@@ -1502,7 +1516,7 @@ export function deriveTacticalStructuralLevels(
       : gammaLevels.putWall > 0 &&
           Math.abs(payload.spotPrice - gammaLevels.putWall) / Math.max(1, payload.spotPrice) < 0.025
         ? gammaLevels.putWall
-        : Number((payload.spotPrice * 0.992).toFixed(2));
+        : 0;
 
   let putWall = rawPutWall;
   const minStepOffset = Math.min(0.5, Math.max(0.05, payload.spotPrice * 0.001));
@@ -1548,6 +1562,20 @@ export function deriveTacticalStructuralLevels(
       ? zeroDteLevels.zeroGamma
       : gammaLevels.zeroGamma;
 
+  const hasLiveStructuralWalls =
+    payload.hasLiveStructuralWalls === false
+      ? false
+      : Boolean(callWall > 0 && putWall > 0 && callWall > putWall);
+
+  const spotLagPct =
+    typeof payload.spotLagPct === "number" && Number.isFinite(payload.spotLagPct)
+      ? payload.spotLagPct
+      : payload.spotPrice > 0 &&
+          typeof payload.spotLagDollars === "number" &&
+          Number.isFinite(payload.spotLagDollars)
+        ? Number((Math.abs(payload.spotLagDollars) / payload.spotPrice).toFixed(6))
+        : undefined;
+
   const netGexMillions = Number(((payload.netMetrics?.netGex ?? 0) * 1000).toFixed(2));
   const dealerFlow = computeDealerFlowSummary({
     spot: payload.spotPrice,
@@ -1579,6 +1607,8 @@ export function deriveTacticalStructuralLevels(
       : null,
     netGexMillions,
     netVexMillions: Number((payload.netMetrics?.netVex ?? 0).toFixed(2)),
+    hasLiveStructuralWalls,
+    spotLagPct,
   };
 }
 

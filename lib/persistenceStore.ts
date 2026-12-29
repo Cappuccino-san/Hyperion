@@ -152,33 +152,41 @@ const DEFAULT_ALPHA_PRIORS: AlphaPriorsState = {
 };
 
 const globalForPersistence = globalThis as unknown as {
-  __hyperionLedgerMemCache?: Map<string, { store: DailyTradeStore; mtimeMs: number }>;
-  __hyperionIntradayMemCache?: Map<string, { store: DailyStore; mtimeMs: number }>;
-  __hyperionPolicyMemCache?: Map<string, { policy: SessionPlaybookPolicy; mtimeMs: number }>;
-  __hyperionPriorsMemCache?: { priors: AlphaPriorsState; mtimeMs: number } | null;
+  __hyperionLedgerMemCache?: Map<string, { store: DailyTradeStore; mtimeMs: number; size?: number }>;
+  __hyperionIntradayMemCache?: Map<string, { store: DailyStore; mtimeMs: number; size?: number }>;
+  __hyperionPolicyMemCache?: Map<string, { policy: SessionPlaybookPolicy; mtimeMs: number; size?: number }>;
+  __hyperionPriorsMemCache?: { priors: AlphaPriorsState; mtimeMs: number; size?: number } | null;
   __hyperionWriteSeq?: number;
   __hyperionCustomAdapter?: DurableKvAdapter | null;
   __hyperionBootHydrated?: boolean;
   __hyperionHydratePromise?: Promise<{ hydratedKeys: number; backend: DurableBackendKind }> | null;
   __hyperionPendingRemoteWrites?: Set<Promise<void>>;
+  __hyperionFailedRemoteWrites?: Map<string, { key: string; serialized: string; attempts: number; lastErrorAtMs: number }>;
   __hyperionWarnedPgFallback?: boolean;
   __hyperionTursoSchemaReady?: boolean;
 };
 
-function getLedgerMemMap(): Map<string, { store: DailyTradeStore; mtimeMs: number }> {
+function getLedgerMemMap(): Map<string, { store: DailyTradeStore; mtimeMs: number; size?: number }> {
   return (globalForPersistence.__hyperionLedgerMemCache ??= new Map());
 }
 
-function getIntradayMemMap(): Map<string, { store: DailyStore; mtimeMs: number }> {
+function getIntradayMemMap(): Map<string, { store: DailyStore; mtimeMs: number; size?: number }> {
   return (globalForPersistence.__hyperionIntradayMemCache ??= new Map());
 }
 
-function getPolicyMemMap(): Map<string, { policy: SessionPlaybookPolicy; mtimeMs: number }> {
+function getPolicyMemMap(): Map<string, { policy: SessionPlaybookPolicy; mtimeMs: number; size?: number }> {
   return (globalForPersistence.__hyperionPolicyMemCache ??= new Map());
 }
 
 function getPendingWritesSet(): Set<Promise<void>> {
   return (globalForPersistence.__hyperionPendingRemoteWrites ??= new Set());
+}
+
+function getFailedRemoteWritesMap(): Map<
+  string,
+  { key: string; serialized: string; attempts: number; lastErrorAtMs: number }
+> {
+  return (globalForPersistence.__hyperionFailedRemoteWrites ??= new Map());
 }
 
 export function getPersistenceCacheDir(): string {
@@ -220,16 +228,52 @@ export function resetPersistenceMemCachesForTests(): void {
   getLedgerMemMap().clear();
   getIntradayMemMap().clear();
   getPolicyMemMap().clear();
+  getFailedRemoteWritesMap().clear();
   globalForPersistence.__hyperionPriorsMemCache = null;
   globalForPersistence.__hyperionBootHydrated = false;
   globalForPersistence.__hyperionHydratePromise = null;
 }
 
-export async function flushPersistenceWritesForTests(): Promise<void> {
+export async function flushPersistenceWrites(
+  timeoutMs: number = 4_000
+): Promise<{ flushed: number; failed: number }> {
   const pending = Array.from(getPendingWritesSet());
   if (pending.length > 0) {
-    await Promise.allSettled(pending);
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise<void>((resolve) => setTimeout(resolve, Math.max(250, timeoutMs))),
+    ]);
   }
+  const adapter = resolveDurableAdapter();
+  const failedMap = getFailedRemoteWritesMap();
+  if (!adapter || failedMap.size === 0) {
+    return { flushed: pending.length, failed: failedMap.size };
+  }
+  let flushed = pending.length;
+  const entries = Array.from(failedMap.values());
+  for (const item of entries) {
+    try {
+      await Promise.race([
+        adapter.set(item.key, item.serialized),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("REMOTE_FLUSH_TIMEOUT")), Math.max(500, timeoutMs))
+        ),
+      ]);
+      failedMap.delete(item.key);
+      flushed++;
+    } catch {
+      item.attempts += 1;
+      item.lastErrorAtMs = Date.now();
+      if (item.attempts >= 5) {
+        failedMap.delete(item.key);
+      }
+    }
+  }
+  return { flushed, failed: failedMap.size };
+}
+
+export async function flushPersistenceWritesForTests(): Promise<void> {
+  await flushPersistenceWrites(4_000);
 }
 
 function atomicWriteJsonSync(filePath: string, payload: unknown, compact = false): number {
@@ -249,15 +293,27 @@ function atomicWriteJsonSync(filePath: string, payload: unknown, compact = false
       ? JSON.stringify(payload)
       : JSON.stringify(payload, null, 2);
     fs.writeFileSync(tmpPath, serialized, "utf-8");
-    try {
-      fs.renameSync(tmpPath, filePath);
-    } catch (err: any) {
-      const code = err?.code;
-      if (code === "EPERM" || code === "EACCES" || code === "EBUSY" || code === "EXDEV") {
-        // Non-blocking fallback for locked Windows bind mounts (avoids Atomics.wait event-loop freeze)
+    const backoffsMs = [5, 15, 30];
+    for (let attempt = 0; attempt <= backoffsMs.length; attempt++) {
+      try {
+        fs.renameSync(tmpPath, filePath);
+        break;
+      } catch (err: any) {
+        const code = err?.code;
+        const isRetryable = code === "EPERM" || code === "EBUSY" || code === "EACCES";
+        if (!isRetryable && code !== "EXDEV") {
+          throw err;
+        }
+        if (attempt < backoffsMs.length && isRetryable) {
+          const until = Date.now() + backoffsMs[attempt];
+          while (Date.now() < until) {
+            // Bounded retry backoff for Windows EPERM/EBUSY atomic rename contention
+          }
+          continue;
+        }
+        // Final direct write fallback if Windows bind mount still holds a handle
         fs.writeFileSync(filePath, serialized, "utf-8");
-      } else {
-        throw err;
+        break;
       }
     }
     try {
@@ -274,7 +330,6 @@ function atomicWriteJsonSync(filePath: string, payload: unknown, compact = false
       // Ignore cleanup error
     }
   }
-  return 0;
 }
 
 function reapStaleFiles(
@@ -298,8 +353,15 @@ function reapStaleFiles(
     }
     const staleTmpCutoffMs = nowDate.getTime() - 5 * 60_000;
     for (const f of files) {
-      // Never prune durable append-only dealer-flow tape archives or execution lease files
-      if (f === "dealer-flow-tape" || f === "execution-leader.lease.json") continue;
+      // Never prune durable append-only dealer-flow tape archives (.jsonl) or execution lease files
+      if (
+        f === "dealer-flow-tape" ||
+        f.startsWith("dealer-flow-tape") ||
+        f.endsWith(".jsonl") ||
+        f === "execution-leader.lease.json"
+      ) {
+        continue;
+      }
       if (f.startsWith(prefix) && f.includes(".json.tmp.")) {
         try {
           const full = path.join(cacheDir, f);
@@ -511,15 +573,16 @@ function resolveDurableAdapter(): DurableKvAdapter | null {
         }
       },
       async set(key: string, value: string) {
-        try {
-          await fetch(base, {
-            method: "POST",
-            headers: { ...authHeader, "Content-Type": "application/json" },
-            body: JSON.stringify({ key, value }),
-            cache: "no-store",
-            signal: AbortSignal.timeout(4000),
-          });
-        } catch {}
+        const res = await fetch(base, {
+          method: "POST",
+          headers: { ...authHeader, "Content-Type": "application/json" },
+          body: JSON.stringify({ key, value }),
+          cache: "no-store",
+          signal: AbortSignal.timeout(4000),
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP_KV_SET_FAILED_${res.status}`);
+        }
       },
       async listKeys(prefix: string) {
         try {
@@ -613,9 +676,21 @@ function scheduleRemoteWrite(key: string, payload: unknown): void {
   if (!adapter) return;
   const serialized = JSON.stringify(payload);
   const pendingSet = getPendingWritesSet();
+  const failedMap = getFailedRemoteWritesMap();
   const task = adapter
     .set(key, serialized)
-    .catch(() => {})
+    .then(() => {
+      failedMap.delete(key);
+    })
+    .catch(() => {
+      const prev = failedMap.get(key);
+      failedMap.set(key, {
+        key,
+        serialized,
+        attempts: (prev?.attempts ?? 0) + 1,
+        lastErrorAtMs: Date.now(),
+      });
+    })
     .finally(() => {
       pendingSet.delete(task);
     });
@@ -626,7 +701,19 @@ async function writeRemoteNow(key: string, payload: unknown): Promise<void> {
   const adapter = resolveDurableAdapter();
   if (!adapter) return;
   const serialized = JSON.stringify(payload);
-  await adapter.set(key, serialized).catch(() => {});
+  const failedMap = getFailedRemoteWritesMap();
+  try {
+    await adapter.set(key, serialized);
+    failedMap.delete(key);
+  } catch {
+    const prev = failedMap.get(key);
+    failedMap.set(key, {
+      key,
+      serialized,
+      attempts: (prev?.attempts ?? 0) + 1,
+      lastErrorAtMs: Date.now(),
+    });
+  }
 }
 
 // ============================================================================
@@ -646,9 +733,7 @@ export function readSessionLedgerSync(sessionDate?: string): DailyTradeStore {
     if (fs.existsSync(filePath)) {
       try {
         const stat = fs.statSync(filePath);
-        if (stat.mtimeMs <= memEntry.mtimeMs && memEntry.mtimeMs > 0) {
-          return memEntry.store;
-        }
+        // Always read & reconcile version/updatedAtMs to avoid filesystem mtime-granularity skip bugs
         const raw = fs.readFileSync(filePath, "utf-8");
         const parsed = JSON.parse(raw) as DailyTradeStore;
         if (
@@ -656,10 +741,12 @@ export function readSessionLedgerSync(sessionDate?: string): DailyTradeStore {
           parsed.date === targetDate &&
           parsed.activePositions &&
           (stat.mtimeMs > memEntry.mtimeMs ||
+            stat.size !== memEntry.size ||
             (parsed.version ?? 0) > (memEntry.store.version ?? 0) ||
+            (parsed.updatedAtMs ?? 0) > (memEntry.store.updatedAtMs ?? 0) ||
             (Array.isArray(parsed.alerts) && parsed.alerts.length > (memEntry.store.alerts?.length ?? 0)))
         ) {
-          memMap.set(targetDate, { store: parsed, mtimeMs: stat.mtimeMs });
+          memMap.set(targetDate, { store: parsed, mtimeMs: stat.mtimeMs, size: stat.size });
           return parsed;
         }
       } catch {
@@ -676,7 +763,7 @@ export function readSessionLedgerSync(sessionDate?: string): DailyTradeStore {
       const stat = fs.statSync(filePath);
       const parsed = JSON.parse(fs.readFileSync(filePath, "utf-8")) as DailyTradeStore;
       if (parsed && parsed.date === targetDate && parsed.activePositions) {
-        memMap.set(targetDate, { store: parsed, mtimeMs: stat.mtimeMs });
+        memMap.set(targetDate, { store: parsed, mtimeMs: stat.mtimeMs, size: stat.size });
         return parsed;
       }
     } catch {
@@ -770,10 +857,10 @@ export function readIntradayStoreSync(sessionDate?: string): DailyStore {
     if (fs.existsSync(filePath)) {
       try {
         const stat = fs.statSync(filePath);
-        if (stat.mtimeMs > memEntry.mtimeMs) {
+        if (stat.mtimeMs !== memEntry.mtimeMs || stat.size !== memEntry.size) {
           const parsed = JSON.parse(fs.readFileSync(filePath, "utf-8")) as DailyStore;
           if (parsed && parsed.date === targetDate && parsed.tickers) {
-            memMap.set(targetDate, { store: parsed, mtimeMs: stat.mtimeMs });
+            memMap.set(targetDate, { store: parsed, mtimeMs: stat.mtimeMs, size: stat.size });
             return parsed;
           }
         }
