@@ -55,6 +55,7 @@ export interface PrzmSignalPoint {
 
 export interface EvaluatedCallEntry {
   id: string;
+  ticker?: string;
   timeFormatted: string;
   type: "LONG" | "SHORT";
   contractType?: "CALL" | "PUT";
@@ -73,6 +74,11 @@ export interface EvaluatedCallEntry {
   exitReason?: string;
   exitQuoteSource?: "LIVE_CHAIN_BID" | "DELAYED_CBOE_BID" | "BS_FALLBACK";
   isServerTrade?: boolean;
+  originBackfill?: boolean;
+  noLiveChain?: boolean;
+  chainMode?: "LIVE_GEX" | "NO_LIVE_CHAIN";
+  executionMode?: "PAPER_SHADOW" | "LIVE";
+  discordDeliveryStatus?: "PENDING" | "SENT" | "FAILED";
 }
 
 export interface ServerTradeData {
@@ -83,7 +89,8 @@ export interface ServerTradeData {
 }
 
 export interface PrzmLedgerSummary {
-  entries: EvaluatedCallEntry[]; // Newest first
+  entries: EvaluatedCallEntry[]; // Newest first (LIVE only, excludes originBackfill)
+  backfillEntries?: EvaluatedCallEntry[]; // Newest first (originBackfill === true isolated)
   activeCall: EvaluatedCallEntry | null;
   totalCalls: number;
   rightCount: number;
@@ -158,9 +165,12 @@ export function evaluatePrzmCallLedger(
   activeFsmState?: "LONG" | "SHORT" | "STAND_ASIDE",
   serverTrades?: ServerTradeData,
   ticker = "SPY",
-  replayBarTsSec?: number
+  replayBarTsSec?: number,
+  includeAllTickers = false
 ): PrzmLedgerSummary {
   const normTicker = (ticker || "SPY").trim().toUpperCase();
+  const matchesTicker = (posTicker?: string) =>
+    includeAllTickers || !posTicker || posTicker.toUpperCase() === normTicker;
   const hasReplayCutoff = typeof replayBarTsSec === "number" && replayBarTsSec > 0;
   let barStepSec = 300;
   if (series.length >= 2) {
@@ -198,11 +208,11 @@ export function evaluatePrzmCallLedger(
 
   // Reconstruct closed trades from alerts if closedPositions is empty but a SELL_TO_CLOSE alert exists
   const serverClosed = [...rawClosed].filter(
-    (pos: any) => pos && (!pos.ticker || pos.ticker.toUpperCase() === normTicker)
+    (pos: any) => pos && matchesTicker(pos.ticker)
   );
   if (serverClosed.length === 0 && rawAlerts.length > 0) {
     const stcAlerts = rawAlerts.filter(
-      (a: any) => a && a.action === "SELL_TO_CLOSE" && (!a.ticker || a.ticker.toUpperCase() === normTicker)
+      (a: any) => a && a.action === "SELL_TO_CLOSE" && matchesTicker(a.ticker)
     );
     for (const stc of stcAlerts) {
       const baseId = String(stc.id || "").replace(/-stc.*$/, "");
@@ -211,7 +221,7 @@ export function evaluatePrzmCallLedger(
           a &&
           a.action === "BUY_TO_OPEN" &&
           String(a.id || "").startsWith(baseId) &&
-          (!a.ticker || a.ticker.toUpperCase() === normTicker)
+          matchesTicker(a.ticker)
       );
       serverClosed.push({
         id: baseId || stc.id,
@@ -234,6 +244,11 @@ export function evaluatePrzmCallLedger(
         pnlOptionPct: stc.pnlOptionPct,
         pnlSpotPct: stc.pnlSpotPct,
         exitReason: stc.reason || stc.setupName,
+        originBackfill: Boolean(stc.originBackfill || bto?.originBackfill),
+        noLiveChain: Boolean(stc.noLiveChain || bto?.noLiveChain),
+        chainMode: stc.chainMode || bto?.chainMode,
+        executionMode: stc.executionMode || bto?.executionMode,
+        discordDeliveryStatus: bto?.discordDeliveryStatus || stc.discordDeliveryStatus,
       });
     }
   }
@@ -243,7 +258,7 @@ export function evaluatePrzmCallLedger(
     (pos: any) =>
       pos &&
       pos.id &&
-      (!pos.ticker || pos.ticker.toUpperCase() === normTicker) &&
+      matchesTicker(pos.ticker) &&
       !closedIds.has(pos.id) &&
       pos.status !== "CLOSED" &&
       !pos.closedTs &&
@@ -252,6 +267,7 @@ export function evaluatePrzmCallLedger(
   );
 
   const serverEntries: EvaluatedCallEntry[] = [];
+  const backfillEntries: EvaluatedCallEntry[] = [];
 
   for (const pos of serverClosed) {
     if (!pos || !pos.id || String(pos.id).startsWith("test-")) continue;
@@ -298,6 +314,10 @@ export function evaluatePrzmCallLedger(
             ? pos.closedOptionMid
             : undefined;
 
+    const isBackfill = Boolean(pos.originBackfill);
+    const entryTicker = String(pos.ticker || normTicker).toUpperCase();
+    const targetList = isBackfill ? backfillEntries : serverEntries;
+
     if (isStillOpenInReplay) {
       const currentSpot = Number.isFinite(liveSpot) && liveSpot > 0 ? liveSpot : clampedBto;
       const delta = Number((isCall ? currentSpot - clampedBto : clampedBto - currentSpot).toFixed(2));
@@ -306,8 +326,9 @@ export function evaluatePrzmCallLedger(
         openedSec > 0 && refReplaySec > openedSec
           ? Math.max(1, Math.round((refReplaySec - openedSec) / 60))
           : 5;
-      serverEntries.push({
+      targetList.push({
         id: pos.id,
+        ticker: entryTicker,
         timeFormatted: pos.openedTs ? formatPrzmTime(pos.openedAt, pos.openedTs) : (pos.openedAt || ""),
         type,
         contractType: isCall ? "CALL" : "PUT",
@@ -320,6 +341,11 @@ export function evaluatePrzmCallLedger(
         index: 0,
         contractLabel: (pos.contractLabel || (pos as any).optionSymbol),
         isServerTrade: true,
+        originBackfill: isBackfill,
+        noLiveChain: Boolean(pos.noLiveChain || pos.chainMode === "NO_LIVE_CHAIN"),
+        chainMode: pos.chainMode,
+        executionMode: pos.executionMode,
+        discordDeliveryStatus: pos.discordDeliveryStatus,
       });
       continue;
     }
@@ -346,8 +372,9 @@ export function evaluatePrzmCallLedger(
         ? Math.max(1, Math.round((closedSec - openedSec) / 60))
         : 5;
 
-    serverEntries.push({
+    targetList.push({
       id: pos.id,
+      ticker: entryTicker,
       timeFormatted: pos.openedTs ? formatPrzmTime(pos.openedAt, pos.openedTs) : (pos.openedAt || ""),
       type,
       contractType: isCall ? "CALL" : "PUT",
@@ -366,6 +393,11 @@ export function evaluatePrzmCallLedger(
       exitReason: pos.exitReason,
       exitQuoteSource: pos.exitQuoteSource,
       isServerTrade: true,
+      originBackfill: isBackfill,
+      noLiveChain: Boolean(pos.noLiveChain || pos.chainMode === "NO_LIVE_CHAIN"),
+      chainMode: pos.chainMode,
+      executionMode: pos.executionMode,
+      discordDeliveryStatus: pos.discordDeliveryStatus,
     });
   }
 
@@ -394,8 +426,19 @@ export function evaluatePrzmCallLedger(
         ? Math.max(1, Math.round((nowTs - openedSec) / 60))
         : 5;
 
-    serverEntries.push({
+    const isBackfill = Boolean(pos.originBackfill);
+    const entryTicker = String(pos.ticker || normTicker).toUpperCase();
+    const targetList = isBackfill ? backfillEntries : serverEntries;
+    const activeSpotRef =
+      entryTicker === normTicker && Number.isFinite(liveSpot) && liveSpot > 0
+        ? liveSpot
+        : typeof pos.currentSpotPrice === "number" && pos.currentSpotPrice > 0
+          ? pos.currentSpotPrice
+          : clampedBto;
+    const activeDelta = Number((isCall ? activeSpotRef - clampedBto : clampedBto - activeSpotRef).toFixed(2));
+    targetList.push({
       id: pos.id,
+      ticker: entryTicker,
       timeFormatted: pos.openedTs ? formatPrzmTime(pos.openedAt, pos.openedTs) : (pos.openedAt || ""),
       type,
       contractType: isCall ? "CALL" : "PUT",
@@ -411,18 +454,24 @@ export function evaluatePrzmCallLedger(
                 ? pos.btoOptionMid
                 : undefined,
       status: "OPEN",
-      delta,
+      delta: activeDelta,
       heldMinutes: heldMin,
       heldLabel: formatHeldDuration(heldMin),
       index: 0,
       contractLabel: (pos.contractLabel || (pos as any).optionSymbol),
       isServerTrade: true,
+      originBackfill: isBackfill,
+      noLiveChain: Boolean(pos.noLiveChain || pos.chainMode === "NO_LIVE_CHAIN"),
+      chainMode: pos.chainMode,
+      executionMode: pos.executionMode,
+      discordDeliveryStatus: pos.discordDeliveryStatus,
     });
   }
 
-  if (!signals.length && !serverEntries.length) {
+  if (!signals.length && !serverEntries.length && !backfillEntries.length) {
     return {
       entries: [],
+      backfillEntries: [],
       activeCall: null,
       totalCalls: 0,
       rightCount: 0,
@@ -528,14 +577,16 @@ export function evaluatePrzmCallLedger(
     };
   });
 
-  // When authoritative server trades exist or have loaded cleanly, lock the ledger to the Single-Slot Sniper Automaton
-  // so unexecuted FSM transitions do not dilute the live execution scoreboard.
+  // When authoritative server trades are supplied (including transient `loaded: false` during fetch),
+  // strictly lock the ledger to server entries so unexecuted client-side FSM signals never leak into [ CALL LOG ].
+  const hasServerTradeLifecycle =
+    serverTrades !== undefined && typeof serverTrades.loaded === "boolean";
   const ledgerLoaded =
     serverTrades !== undefined
       ? Boolean(serverTrades.loaded)
       : Boolean(storeState?.serverTradesLoaded);
   const mergedEntries: EvaluatedCallEntry[] =
-    serverEntries.length > 0 || ledgerLoaded
+    serverEntries.length > 0 || backfillEntries.length > 0 || ledgerLoaded || hasServerTradeLifecycle
       ? [...serverEntries]
       : [...chronologicalEntries];
 
@@ -582,6 +633,7 @@ export function evaluatePrzmCallLedger(
 
   return {
     entries: [...mergedEntries].reverse(),
+    backfillEntries: [...backfillEntries].reverse(),
     activeCall,
     totalCalls: mergedEntries.length,
     rightCount,
@@ -1291,11 +1343,24 @@ export const PrzmCallLogDeck: React.FC<{
   replayBarTsSec,
 }) => {
   const [activeTab, setActiveTab] = useState<"LIVE" | "SHADOW">("LIVE");
+  const [tickerFilter, setTickerFilter] = useState<"ALL" | "TICKER">("ALL");
+  const normTicker = (ticker || "SPY").trim().toUpperCase();
   const ledger = useMemo(
-    () => evaluatePrzmCallLedger(signals, series, liveSpot, activeFsmState, serverTrades, ticker, replayBarTsSec),
-    [signals, series, liveSpot, activeFsmState, serverTrades, ticker, replayBarTsSec]
+    () =>
+      evaluatePrzmCallLedger(
+        signals,
+        series,
+        liveSpot,
+        activeFsmState,
+        serverTrades,
+        normTicker,
+        replayBarTsSec,
+        tickerFilter === "ALL"
+      ),
+    [signals, series, liveSpot, activeFsmState, serverTrades, normTicker, replayBarTsSec, tickerFilter]
   );
 
+  const backfillEntries = ledger.backfillEntries ?? [];
   const shadowEntries = useMemo(
     () => [...(zeroShadow?.entriesToday ?? [])].reverse(),
     [zeroShadow?.entriesToday]
@@ -1308,6 +1373,18 @@ export const PrzmCallLogDeck: React.FC<{
         title="CALL LOG"
         rightSlot={
           <div className="flex items-center gap-1.5 font-mono text-[10px] tabular-nums">
+            <button
+              type="button"
+              onClick={() => setTickerFilter((prev) => (prev === "ALL" ? "TICKER" : "ALL"))}
+              className={`px-2 py-0.5 rounded border transition cursor-pointer ${
+                tickerFilter === "ALL"
+                  ? "bg-indigo-500/15 border-indigo-400/55 text-indigo-300 font-bold"
+                  : "bg-slate-900/80 border-slate-700 text-slate-300 hover:text-white"
+              }`}
+              title="Toggle all-ticker portfolio view vs active ticker filter"
+            >
+              {tickerFilter === "ALL" ? "ALL TICKERS" : normTicker}
+            </button>
             <button
               type="button"
               onClick={() => setActiveTab("LIVE")}
@@ -1327,9 +1404,9 @@ export const PrzmCallLogDeck: React.FC<{
                   ? "bg-cyan-500/15 border-cyan-400/55 text-cyan-300 font-bold"
                   : "bg-slate-900/80 border-slate-800 text-slate-400 hover:text-slate-200"
               }`}
-              title="Paper-only experimental Zero modes (Ask-in / Bid-out, isolated from live portfolio lock)"
+              title="Isolated originBackfill reconstructions & paper-only shadow modes (excluded from LIVE scoreboard & EOD recap)"
             >
-              SHADOW ({shadowEntries.length})
+              BACKFILL / SHADOW ({backfillEntries.length + shadowEntries.length})
             </button>
           </div>
         }
@@ -1391,15 +1468,20 @@ export const PrzmCallLogDeck: React.FC<{
                 return (
                   <div
                     key={entry.id}
-                    className="py-2.5 flex flex-wrap items-center justify-between gap-3 hover:bg-slate-800/20 px-2 rounded transition-colors"
+                    className="py-2.5 flex flex-wrap items-center justify-between gap-2.5 hover:bg-slate-800/20 px-2 rounded transition-colors"
                   >
-                    <span className="text-slate-300 font-semibold tabular-nums min-w-[72px] shrink-0">
+                    {entry.ticker && (
+                      <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700/80 text-[10px] font-bold text-slate-200 shrink-0">
+                        {entry.ticker}
+                      </span>
+                    )}
+                    <span className="text-slate-300 font-semibold tabular-nums min-w-[68px] shrink-0">
                       {entry.timeFormatted}
                     </span>
                     <span className="text-slate-500 text-[10.5px] tabular-nums shrink-0">
                       {entry.heldLabel}
                     </span>
-                    <span className={`font-bold tracking-wider min-w-[88px] shrink-0 ${sideColor}`}>
+                    <span className={`font-bold tracking-wider min-w-[84px] shrink-0 ${sideColor}`}>
                       {dirLabel}
                     </span>
                     <span className="text-slate-200 tabular-nums font-semibold shrink-0">
@@ -1417,6 +1499,31 @@ export const PrzmCallLogDeck: React.FC<{
                         title={entry.contractLabel}
                       >
                         {shortContract}
+                      </span>
+                    )}
+                    {entry.noLiveChain && (
+                      <span
+                        className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-500/45 text-[9.5px] font-bold text-amber-300 shrink-0"
+                        title="Executed without live option chain structural walls"
+                      >
+                        NO_LIVE_CHAIN
+                      </span>
+                    )}
+                    {(entry.executionMode === "PAPER_SHADOW" || !entry.executionMode) && entry.isServerTrade && (
+                      <span className="px-1.5 py-0.5 rounded bg-cyan-950/50 border border-cyan-500/40 text-[9.5px] font-bold text-cyan-300 shrink-0">
+                        PAPER SHADOW
+                      </span>
+                    )}
+                    {entry.discordDeliveryStatus && entry.discordDeliveryStatus !== "SENT" && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded border text-[9.5px] font-bold shrink-0 ${
+                          entry.discordDeliveryStatus === "FAILED"
+                            ? "bg-rose-950/60 border-rose-500/45 text-rose-300"
+                            : "bg-slate-900 border-slate-700 text-slate-400"
+                        }`}
+                        title={`Discord BTO webhook delivery status: ${entry.discordDeliveryStatus}`}
+                      >
+                        DISCORD: {entry.discordDeliveryStatus}
                       </span>
                     )}
                     {typeof entry.btoOptionPrice === "number" && entry.btoOptionPrice > 0 && (
@@ -1475,14 +1582,54 @@ export const PrzmCallLogDeck: React.FC<{
         </div>
       ) : (
         <div className="mt-3 grid grid-cols-1 lg:grid-cols-12 gap-4 items-center font-mono tabular-nums">
-          {/* Left: Causal Paper-Only Shadow Modes (Ask-in / Bid-out) */}
+          {/* Left: Isolated Backfill Reconstructions + Causal Paper-Only Shadow Modes */}
           <div className="lg:col-span-8 divide-y divide-slate-800/60 text-xs">
-            {shadowEntries.length === 0 ? (
+            {backfillEntries.length === 0 && shadowEntries.length === 0 ? (
               <div className="py-4 text-slate-500 tracking-wider uppercase text-[11px]">
-                SHADOW LEDGER ARMED (FOLLOW · FADE · 1DTE) · AWAITING REAL ASK/BID QUOTE TRIGGER
+                BACKFILL / SHADOW LEDGER ARMED · ZERO BACKFILL POLLUTION IN LIVE TAB
               </div>
             ) : (
-              shadowEntries.map((sh) => {
+              <>
+                {backfillEntries.map((bf) => {
+                  const isCall = bf.contractType === "CALL" || bf.type === "LONG";
+                  const pillStyle = isCall
+                    ? "bg-emerald-500/12 border-emerald-500/40 text-emerald-300"
+                    : "bg-rose-500/12 border-rose-500/40 text-rose-300";
+                  const pctStr =
+                    typeof bf.pnlOptionPct === "number"
+                      ? `${bf.pnlOptionPct >= 0 ? "+" : ""}${bf.pnlOptionPct.toFixed(1)}%`
+                      : `${bf.delta >= 0 ? "+" : ""}${bf.delta.toFixed(2)} pts`;
+                  return (
+                    <div
+                      key={`bf-${bf.id}`}
+                      className="py-2.5 flex flex-wrap items-center justify-between gap-2.5 hover:bg-slate-800/20 px-2 rounded"
+                    >
+                      {bf.ticker && (
+                        <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700/80 text-[10px] font-bold text-slate-200">
+                          {bf.ticker}
+                        </span>
+                      )}
+                      <span className="text-slate-300 font-semibold min-w-[66px]">{bf.timeFormatted}</span>
+                      <span className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-500/45 text-[9.5px] text-amber-300 font-bold">
+                        BACKFILL
+                      </span>
+                      {bf.noLiveChain && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-500/45 text-[9.5px] text-amber-300 font-bold">
+                          NO_LIVE_CHAIN
+                        </span>
+                      )}
+                      {bf.contractLabel && (
+                        <span className={`px-2 py-0.5 rounded border text-[10.5px] font-semibold ${pillStyle}`}>
+                          {bf.contractLabel.replace(/\s*\(.*\)/, "")}
+                        </span>
+                      )}
+                      <span className="text-slate-400 text-right flex-1">
+                        {pctStr} · {bf.status}
+                      </span>
+                    </div>
+                  );
+                })}
+                {shadowEntries.map((sh) => {
                 const isCall = sh.contractType === "CALL";
                 const pillStyle = isCall
                   ? "bg-emerald-500/12 border-emerald-500/40 text-emerald-300"
@@ -1517,7 +1664,8 @@ export const PrzmCallLogDeck: React.FC<{
                     </span>
                   </div>
                 );
-              })
+              })}
+              </>
             )}
           </div>
 

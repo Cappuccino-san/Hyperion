@@ -64,7 +64,7 @@ export const createExecutionSlice: StateCreator<
         : "";
     try {
       const res = await fetch(
-        `/api/signals?ticker=${encodeURIComponent(targetTicker)}${dateParam}`,
+        `/api/signals?ticker=${encodeURIComponent(targetTicker)}&scope=all${dateParam}`,
         { cache: "no-store", keepalive: true, signal: ctrl.signal }
       );
       if (

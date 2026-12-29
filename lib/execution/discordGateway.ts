@@ -2,6 +2,7 @@ import {
   buildDiscordWebhookDispatchUrl,
   isValidDiscordWebhookUrl,
 } from "@/lib/discordWebhook";
+import { resolveExecutionMode } from "@/lib/brokerExecution";
 import {
   etMinutesOfDay,
   getSessionBoundsEt,
@@ -37,13 +38,6 @@ export function isAlertDispatchEligible(
   if (!isDiscordTickerAllowed(alert.ticker)) return false;
 
   const etMins = etMinutesOfDay(realNowTs);
-  if (alert.action === "BUY_TO_OPEN") {
-    const isFresh = Math.abs(realNowTs - alert.ts) <= 180;
-    const isRth = etMins >= sessionBounds.rthOpenMins && etMins < sessionBounds.rthCloseMins;
-    return isRth && isFresh;
-  }
-
-  // SELL_TO_CLOSE: allow live retries inside RTH and during post-close MOC grace (+20m) on same session date
   const alertDate = new Date(alert.ts * 1000).toLocaleDateString("en-CA", {
     timeZone: "America/New_York",
   });
@@ -51,6 +45,13 @@ export function isAlertDispatchEligible(
     timeZone: "America/New_York",
   });
   if (alertDate !== nowDate) return false;
+
+  if (alert.action === "BUY_TO_OPEN") {
+    // 1A: Removed permanent 180s silent BTO drop — allow durable RTH retry queue on same session date
+    return etMins >= sessionBounds.rthOpenMins && etMins < sessionBounds.rthCloseMins;
+  }
+
+  // SELL_TO_CLOSE: allow live retries inside RTH and during post-close MOC grace (+20m) on same session date
   return etMins >= sessionBounds.rthOpenMins && etMins <= sessionBounds.rthCloseMins + 20;
 }
 
@@ -86,6 +87,7 @@ export async function flushPendingDiscordAlerts(options?: {
   if (pending.length === 0) return 0;
 
   const sentIds: string[] = [];
+  const failedIds: string[] = [];
   for (const alert of pending) {
     if (options?.signal?.aborted) break;
     const ok = await sendDiscordTradeAlert(
@@ -95,14 +97,22 @@ export async function flushPendingDiscordAlerts(options?: {
     ).catch(() => false);
     if (ok) {
       sentIds.push(alert.id);
+    } else {
+      failedIds.push(alert.id);
     }
   }
 
-  if (sentIds.length > 0) {
+  if (sentIds.length > 0 || failedIds.length > 0) {
     const afterStore = loadTradeStore();
     afterStore.dispatchedAlertIds = afterStore.dispatchedAlertIds || {};
+    const sentSet = new Set(sentIds);
+    const failedSet = new Set(failedIds);
     for (const id of sentIds) {
       afterStore.dispatchedAlertIds[id] = true;
+    }
+    for (const a of afterStore.alerts) {
+      if (sentSet.has(a.id)) a.discordDeliveryStatus = "SENT";
+      else if (failedSet.has(a.id)) a.discordDeliveryStatus = "FAILED";
     }
     saveTradeStore(afterStore);
   }
@@ -178,6 +188,12 @@ export async function sendDiscordTradeAlert(
   try {
     const isBto = alert.action === "BUY_TO_OPEN";
     const isCalls = alert.contractType === "CALL";
+    const isPaperShadow =
+      alert.executionMode === "PAPER_SHADOW" ||
+      (alert.executionMode !== "LIVE" && resolveExecutionMode() !== "LIVE");
+    const isNoLiveChain =
+      alert.noLiveChain === true || alert.chainMode === "NO_LIVE_CHAIN";
+    const modePrefix = `${isPaperShadow ? "[PAPER SHADOW] " : ""}${isNoLiveChain ? "[NO_LIVE_CHAIN] " : ""}`;
 
     let embedColor: number;
     let title: string;
@@ -199,8 +215,8 @@ export async function sendDiscordTradeAlert(
       const expTabStr = alert.robinhoodTab || alert.robinhoodExp || alert.expHuman || alert.expiration;
       const optSuffix = alert.contractType === "CALL" ? "C" : "P";
 
-      title = `${emoji} BTO ${qty}x ${alert.ticker} ${alert.strike}${optSuffix} @ Ask $${ask.toFixed(2)} (Max Limit $${maxChaseLimit.toFixed(2)})`;
-      description = `**Setup:** ${alert.setupName}\n${
+      title = `${modePrefix}${emoji} BTO ${qty}x ${alert.ticker} ${alert.strike}${optSuffix} @ Ask $${ask.toFixed(2)} (Max Limit $${maxChaseLimit.toFixed(2)})`;
+      description = `**Setup:** ${alert.setupName}${isNoLiveChain ? " · `[NO_LIVE_CHAIN]`" : ""}\n${
         alert.altContractNote ? `⚠️ *${alert.altContractNote}*\n` : ""
       }**Contract:** \`${alert.contractLabel}\``;
 
@@ -218,7 +234,7 @@ export async function sendDiscordTradeAlert(
         ? `T2 **$${alert.target2Spot.toFixed(2)}** (~$${alert.estTp2Mid.toFixed(2)} / +${alert.tp2Pct ?? 100}%)`
         : `T2 **$${alert.target2Spot.toFixed(2)}**`;
       const hardStop45 = Number(Math.max(0.01, ask * 0.55).toFixed(2));
-      const stopEst = `Hard Stop **$${hardStop45.toFixed(2)} (-45%)** or Spot **$${alert.stopLossSpot.toFixed(2)}**\nRatchet: **+30%→BE** · **+60%→+25%** · **+100%→Trail** · **Flux-Flip ≥+50%**`;
+      const stopEst = `Hard Stop **$${hardStop45.toFixed(2)} (-45%)** or Spot **$${alert.stopLossSpot.toFixed(2)}**\nRatchet: **+40%→+10% (5m Close)** · **+60%→+25% (Bid)** · **+100%→Trail** · **Flux-Flip ≥+50%**`;
 
       const wallRoomPts =
         alert.contractType === "CALL" && typeof alert.callWall === "number" && alert.callWall > alert.btoSpotPrice
@@ -369,7 +385,8 @@ export async function sendDiscordTradeAlert(
         title = `🛑 ${badge} · ${alert.ticker} ${alert.contractType}S`;
       }
 
-      description = `**Contract:** \`${alert.contractLabel}\` · **Setup:** ${alert.setupName}\n**Exit Action:** ${alert.reason}`;
+      title = `${modePrefix}${title}`;
+      description = `**Contract:** \`${alert.contractLabel}\` · **Setup:** ${alert.setupName}${isNoLiveChain ? " · `[NO_LIVE_CHAIN]`" : ""}\n**Exit Action:** ${alert.reason}`;
 
       const rawSpotDiff = alert.spotPrice - alert.btoSpotPrice;
       const spotChangePct = alert.btoSpotPrice > 0 ? (rawSpotDiff / alert.btoSpotPrice) * 100 : 0;
@@ -444,9 +461,11 @@ export async function sendDiscordTradeAlert(
           fields,
           timestamp: new Date().toISOString(),
           footer: {
-            text: isBto
-              ? "Hyperion · Sub-$1.00 Small Account Options Engine (1 Contract Max)"
-              : "Hyperion · STC Small Account Options Engine",
+            text: `${isPaperShadow ? "[PAPER SHADOW] " : ""}${
+              isBto
+                ? "Hyperion · Sub-$1.00 Small Account Options Engine (1 Contract Max)"
+                : "Hyperion · STC Small Account Options Engine"
+            }`,
           },
         },
       ],

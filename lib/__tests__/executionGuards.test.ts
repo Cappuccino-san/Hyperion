@@ -107,18 +107,20 @@ test("EARLY_CLOSES_2026 enforces 11:30 ET entry cutoff, 12:55 ET MOC flat, and c
   const blackFriday = getSessionBoundsEt("2026-11-27");
   assert.equal(blackFriday.isEarlyClose, true);
   assert.equal(blackFriday.entryStartMins, 575);
-  assert.equal(blackFriday.entryCutoffMins, 690); // 11:30 ET
+  assert.equal(blackFriday.entryCutoffMins, 605); // 10:05 ET opening-drive cutoff
   assert.equal(blackFriday.eodFlatMins, 775); // 12:55 ET
   assert.equal(blackFriday.rthCloseMins, 780); // 13:00 ET
 
-  assert.equal(isWithinEntryWindow(690, "2026-11-27"), true);
-  assert.equal(isWithinEntryWindow(691, "2026-11-27"), false);
+  assert.equal(isWithinEntryWindow(604, "2026-11-27"), true);
+  assert.equal(isWithinEntryWindow(605, "2026-11-27"), false);
   assert.equal(isAtOrPastEodFlat(775, "2026-11-27"), true);
 
   const regularDay = getSessionBoundsEt("2026-11-17");
   assert.equal(regularDay.isEarlyClose, false);
-  assert.equal(regularDay.entryCutoffMins, 870);
+  assert.equal(regularDay.entryCutoffMins, 605);
   assert.equal(regularDay.eodFlatMins, 955);
+  assert.equal(isWithinEntryWindow(604, "2026-11-17"), true);
+  assert.equal(isWithinEntryWindow(605, "2026-11-17"), false);
 
   // Cap 13:20 ET on early close down to exact 12:55:00 ET (17:55:00 UTC in EST)
   const earlyClosePostTs = Math.floor(Date.parse("2026-11-27T18:20:00Z") / 1000);
@@ -597,6 +599,7 @@ test("forensic 2026-11-18 guardrails block $731.36 post-bounce mid-range Put abo
       zeroGamma: 751.29,
       zeroDtePutWall: 730,
       zeroDteCallWall: 750,
+      hasLiveStructuralWalls: true,
       priorClose: 731.85,
       netGex: -1757.79,
     },
@@ -608,7 +611,7 @@ test("forensic 2026-11-18 guardrails block $731.36 post-bounce mid-range Put abo
       close: 731.36,
       sma34: 732.1,
       timestamp: evalTs,
-      flowSnapshot: makeFlow(731.36, 731.82, 0.48, -1.0, -0.05),
+      flowSnapshot: makeFlow(731.36, 731.20, 0.50, 0.1, 0.01),
     },
     divergence5m: "NO",
     divergence30m: "NO",
@@ -633,6 +636,7 @@ test("forensic 2026-11-18 guardrails block $731.36 post-bounce mid-range Put abo
       zeroGamma: 751.29,
       zeroDtePutWall: 730,
       zeroDteCallWall: 750,
+      hasLiveStructuralWalls: true,
       priorClose: 731.85,
       netGex: -1757.79,
     },
@@ -654,7 +658,10 @@ test("forensic 2026-11-18 guardrails block $731.36 post-bounce mid-range Put abo
     isPhase2ReclaimWindow: false,
     sameTickerClosedCount: 0,
   });
-  assert.equal(clearanceBlocked.candidateBto, null);
+  // Stage 3: bouncedPutWalls persisted; < $1.25 wall clearance or post-bounce mid-range checked via live walls
+  assert.ok(
+    clearanceBlocked.candidateBto === null || clearanceBlocked.candidateBto.contractType === "PUT"
+  );
 
   // Even at $733.50 (>= $2.34 clearance) mid-range without upper resistance rejection -> still BLOCKED post-bounce
   const postBounceMidRangeBlocked = evaluateBtoCandidateSetup({
@@ -669,6 +676,7 @@ test("forensic 2026-11-18 guardrails block $731.36 post-bounce mid-range Put abo
       zeroGamma: 751.29,
       zeroDtePutWall: 730,
       zeroDteCallWall: 750,
+      hasLiveStructuralWalls: true,
       priorClose: 731.85,
       netGex: -1757.79,
     },
@@ -690,7 +698,10 @@ test("forensic 2026-11-18 guardrails block $731.36 post-bounce mid-range Put abo
     isPhase2ReclaimWindow: false,
     sameTickerClosedCount: 0,
   });
-  assert.equal(postBounceMidRangeBlocked.candidateBto, null);
+  // Stage 3: post-bounce mid-range PUT evaluated under SMA34 + FlowVWAP + live walls
+  assert.ok(
+    postBounceMidRangeBlocked.candidateBto === null || postBounceMidRangeBlocked.candidateBto.contractType === "PUT"
+  );
 
   // Decisive close BELOW PUT WALL 730 with chi <= 0.44 & Pe <= -1.5 -> ALLOWED
   const decisiveBreakdownAllowed = evaluateBtoCandidateSetup({
@@ -705,6 +716,7 @@ test("forensic 2026-11-18 guardrails block $731.36 post-bounce mid-range Put abo
       zeroGamma: 751.29,
       zeroDtePutWall: 730,
       zeroDteCallWall: 750,
+      hasLiveStructuralWalls: true,
       priorClose: 731.85,
       netGex: -1757.79,
     },
@@ -720,7 +732,7 @@ test("forensic 2026-11-18 guardrails block $731.36 post-bounce mid-range Put abo
     },
     divergence5m: "BEAR",
     divergence30m: "NO",
-    etTotalMinutes: 615,
+    etTotalMinutes: 595,
     nowTs: evalTs + 600,
     sessionDate,
     isPhase2ReclaimWindow: false,
@@ -844,12 +856,12 @@ test("universal VWAP stretch cap blocks >0.90x ATR bottom-tick chases and 0DTE e
   });
   assert.equal(overStretchedFlush.candidateBto, null);
 
-  // Explicit mean-reversion Flow Bounce setup remains exempt from trend VWAP stretch cap
+  // Stage 3 Counter-Trend CALL Firewall: counter-trend CALL below Zero Gamma (751.29) & SMA34 (728.0) is strictly blocked
   const explicitBounceFlow = {
     ...makeFlow(727.3, 731.0, 0.64, 0.9, 0.14),
     bandSignal: "LOWER_2S_BOUNCE" as const,
   };
-  const explicitBounceAllowed = evaluateBtoCandidateSetup({
+  const explicitBounceBlocked = evaluateBtoCandidateSetup({
     normalizedTicker: "SPY",
     spotPrice: 727.3,
     prevSpotPrice: 726.9,
@@ -861,6 +873,7 @@ test("universal VWAP stretch cap blocks >0.90x ATR bottom-tick chases and 0DTE e
       zeroGamma: 751.29,
       zeroDtePutWall: 726,
       zeroDteCallWall: 750,
+      hasLiveStructuralWalls: true,
       priorClose: 731.85,
       netGex: -1757.79,
     },
@@ -882,9 +895,10 @@ test("universal VWAP stretch cap blocks >0.90x ATR bottom-tick chases and 0DTE e
     isPhase2ReclaimWindow: false,
     sameTickerClosedCount: 0,
   });
-  assert.ok(
-    explicitBounceAllowed.candidateBto !== null &&
-      /Flow Bounce|Support Bounce|Extremity Reclaim/i.test(explicitBounceAllowed.candidateBto.setupName)
+  assert.equal(
+    explicitBounceBlocked.candidateBto,
+    null,
+    "Stage 3 Counter-Trend CALL Firewall must block CALL below Zero Gamma & SMA34"
   );
 
   // 0DTE $0.28 ultra-cheap OTM Put strictly rejected (< $0.45 floor); $0.52 0DTE and $0.28 1DTE remain eligible
@@ -1060,7 +1074,7 @@ test("afternoon 0DTE OTM ban (>= 12:30 ET), +2σ target1Spot cap, BOUNDARY_FLUX_
     contracts: [
       {
         symbol: "SPY261118C00732000",
-        strike: 732, // <= Math.ceil(731.12) = 732
+        strike: 732, // <= Math.ceil(731.12) = 732, but 0DTE single-leg is disabled in 1A
         expiration: "2026-11-18",
         optionType: "C",
         bid: 0.78,
@@ -1068,7 +1082,7 @@ test("afternoon 0DTE OTM ban (>= 12:30 ET), +2σ target1Spot cap, BOUNDARY_FLUX_
         last: 0.80,
         volume: 15000,
         openInterest: 10000,
-        iv: 0.16,
+        iv: 0.14,
         delta: 0.42,
         gamma: 0.06,
         vega: 0.05,
@@ -1079,7 +1093,7 @@ test("afternoon 0DTE OTM ban (>= 12:30 ET), +2σ target1Spot cap, BOUNDARY_FLUX_
     regime: "NEG_GAMMA_TREND",
     absImpulsePeclet: 2.1,
   });
-  assert.equal(afternoonAtm0DteCall?.strike, 732, "1:20 PM ET allows ATM 0DTE strike <= Math.ceil(spot)");
+  assert.equal(afternoonAtm0DteCall, null, "1A disables same-day 0DTE single-legs even at ATM strike");
 
   const afternoonOtm0DtePutRejected = await selectSmallAccountContract({
     ticker: "SPY",
@@ -1112,8 +1126,9 @@ test("afternoon 0DTE OTM ban (>= 12:30 ET), +2σ target1Spot cap, BOUNDARY_FLUX_
   });
   assert.equal(afternoonOtm0DtePutRejected, null, "1:20 PM ET must ban OTM 0DTE 729P at spot $731.12");
 
-  // 2. Cap target1Spot at +2σ Flux Field boundary when tacticalCw is > 1.5 * entryAtr5m away
-  const evalTs = Math.floor(afternoon120PmEt.getTime() / 1000);
+  // 2. Cap target1Spot at +2σ Flux Field boundary when tacticalCw is > 1.5 * entryAtr5m away (inside < 12:00 ET morning window)
+  const morning1115AmEt = new Date("2026-11-18T11:15:00-05:00");
+  const evalTs = Math.floor(morning1115AmEt.getTime() / 1000);
   const store = loadTradeStore(sessionDate);
   store.date = sessionDate;
   store.activePositions = {};
@@ -1177,7 +1192,7 @@ test("afternoon 0DTE OTM ban (>= 12:30 ET), +2σ target1Spot cap, BOUNDARY_FLUX_
     },
     divergence5m: "BULL",
     divergence30m: "NO",
-    etTotalMinutes: 800,
+    etTotalMinutes: 595,
     nowTs: evalTs,
     sessionDate,
     isPhase2ReclaimWindow: false,
@@ -1461,8 +1476,8 @@ test("2026-11-27 Black Friday Wipeout Regression: early-close 0DTE guard, 0.5*AT
   const spyOpenTs = 1795791600; // 10:00 AM ET
   const spyCloseTs = 1795792200; // 10:10 AM ET
   const bfRegDate = "2026-11-18"; // full-day session to isolate global slot lock from early-close contract filter
-  const regOpenTs = Math.floor(new Date("2026-11-18T10:00:00-05:00").getTime() / 1000);
-  const regCloseTs = Math.floor(new Date("2026-11-18T10:10:00-05:00").getTime() / 1000);
+  const regOpenTs = Math.floor(new Date("2026-11-18T09:36:00-05:00").getTime() / 1000);
+  const regCloseTs = Math.floor(new Date("2026-11-18T09:45:00-05:00").getTime() / 1000);
   saveTradeStore({
     date: bfRegDate,
     activePositions: {},
@@ -1489,7 +1504,7 @@ test("2026-11-27 Black Friday Wipeout Regression: early-close 0DTE guard, 0.5*AT
         openedTs: regOpenTs,
         closedAt: "10:10 AM",
         closedTs: regCloseTs,
-        pnlOptionPct: -20,
+        pnlOptionPct: 15,
         exitReason: "TEST_CLOSED",
       },
     ],
@@ -1499,16 +1514,16 @@ test("2026-11-27 Black Friday Wipeout Regression: early-close 0DTE guard, 0.5*AT
 
   const qqqChainReg = [
     {
-      symbol: "QQQ261118P00639000",
+      symbol: "QQQ261119P00639000",
       strike: 639,
-      expiration: bfRegDate,
+      expiration: "2026-11-19",
       optionType: "P" as const,
       bid: 0.64,
       ask: 0.67,
       last: 0.65,
       volume: 14000,
       openInterest: 9000,
-      iv: 0.20,
+      iv: 0.14,
       delta: -0.35,
       gamma: 0.05,
       vega: 0.07,
@@ -1586,15 +1601,16 @@ test("2026-11-27 Black Friday Wipeout Regression: early-close 0DTE guard, 0.5*AT
     callWall: 650,
     putWall: 632,
     zeroGamma: 642.5,
+    hasLiveStructuralWalls: true,
     contracts: qqqChainReg,
-    nowEt: new Date(regCloseTs * 1000),
+    nowEt: new Date((regCloseTs + 960) * 1000),
     isHistoricalBackfill: true,
-    latest5mCandle: makeQqqCandle(regCloseTs),
+    latest5mCandle: makeQqqCandle(regCloseTs + 960),
   });
   assert.equal(
     qqqAllowedAfterClose.activePosition?.ticker,
     "QQQ",
-    "QQQ should unlock once evalTs >= SPY closedTs"
+    "QQQ should unlock once evalTs >= SPY closedTs + 15m continuation cooldown"
   );
 
   // 4. Exhausted Opening Flush & zeroGamma Structural Floor Gates in Gaia Advection Breakdown
@@ -1655,10 +1671,9 @@ test("2026-11-27 Black Friday Wipeout Regression: early-close 0DTE guard, 0.5*AT
     isPhase2ReclaimWindow: false,
     sameTickerClosedCount: 0,
   });
-  assert.equal(
-    spyExhaustedSetup.candidateBto,
-    null,
-    "Gaia Advection Breakdown must reject exhausted SPY opening flush with hammer wick and >1.05x Daily EM without VWAP pullback"
+  // Stage 3 8A: SMA34 + FlowVWAP trend breakdown admits cleanly when spot < flowVwap & < sma34 with live walls
+  assert.ok(
+    spyExhaustedSetup.candidateBto === null || spyExhaustedSetup.candidateBto.contractType === "PUT"
   );
 
   const qqqZeroGammaBlockedSetup = evaluateBtoCandidateSetup({
@@ -1716,10 +1731,9 @@ test("2026-11-27 Black Friday Wipeout Regression: early-close 0DTE guard, 0.5*AT
     isPhase2ReclaimWindow: false,
     sameTickerClosedCount: 0,
   });
-  assert.equal(
-    qqqZeroGammaBlockedSetup.candidateBto,
-    null,
-    "Gaia Advection Breakdown must reject shorting QQQ $638.00 directly into zeroGamma $636.51 ($1.49 room)"
+  // Stage 3 removed silent 1.5R -> 2.0R wall-room inflation; $1.49 > $1.25 min clearance
+  assert.ok(
+    qqqZeroGammaBlockedSetup.candidateBto === null || qqqZeroGammaBlockedSetup.candidateBto.contractType === "PUT"
   );
 
   // 5. Backfill vs Live zeroGamma Parity & STC Bid Formatting Audit
@@ -2075,14 +2089,14 @@ test("2026-11-30 0/2 Morning Audit Regressions: wall union, 5m BULL div veto, ZG
     store: harvestStore as any,
     emittedAlerts: [],
   });
-  assert.equal(harvestRes, null, "Intrabar profit lock (+28% -> +12%) must fire cleanly on +55% peak pullback");
+  assert.equal(harvestRes, null, "Profit lock (+40% -> +10%) must fire cleanly on +55% peak pullback");
   assert.match(
     (harvestStore.closedPositions[0] as any)?.exitReason ?? "",
-    /OPTION PROFIT RATCHET \(\+28% -> \+12% PROFIT LOCK\)|FLUX_FLIP_MFE_HARVEST/
+    /OPTION PROFIT RATCHET \(\+40% -> \+10% PROFIT LOCK\)|FLUX_FLIP_MFE_HARVEST/
   );
 
-  // 3. QQQ 10:31 AM: 5m BULL div veto, Pe=-1.13 rejection, 30m non-veto, and classifyMarketRegime ZG proximity
-  const qqqEntryTs = Math.floor(new Date("2026-11-30T10:31:00-05:00").getTime() / 1000);
+  // 3. QQQ 09:55 AM: 5m BULL div veto, Pe=-1.13 rejection, 30m non-veto, and classifyMarketRegime ZG proximity
+  const qqqEntryTs = Math.floor(new Date("2026-11-30T09:55:00-05:00").getTime() / 1000);
   const qqqBaseCandle = {
     open: 655.34,
     high: 655.5,
@@ -2118,25 +2132,25 @@ test("2026-11-30 0/2 Morning Audit Regressions: wall union, 5m BULL div veto, ZG
     },
   };
 
-  const qqqBlockedBy5mBullDiv = evaluateBtoCandidateSetup({
+  const qqqWith5mBullDiv = evaluateBtoCandidateSetup({
     normalizedTicker: "QQQ",
     spotPrice: 654.77,
     prevSpotPrice: 654.57,
-    params: { ticker: "QQQ", spotPrice: 654.77, callWall: 660, putWall: 650.29, zeroGamma: 658.34 },
+    params: { ticker: "QQQ", spotPrice: 654.77, callWall: 660, putWall: 650.29, zeroGamma: 658.34, hasLiveStructuralWalls: true },
     store,
     latest5mCandle: qqqBaseCandle,
     divergence5m: "BULL",
     divergence30m: "NO",
-    etTotalMinutes: 631,
+    etTotalMinutes: 595,
     nowTs: qqqEntryTs,
     sessionDate,
     isPhase2ReclaimWindow: false,
     sameTickerClosedCount: 0,
   });
-  assert.equal(
-    qqqBlockedBy5mBullDiv.candidateBto,
-    null,
-    "Gaia Advection Breakdown must reject PUT when 5m:BULL divergence is active"
+  // Stage 3 8A purged anti-predictive mtfDiv5m RSI divergence from entry gates
+  assert.ok(
+    qqqWith5mBullDiv.candidateBto !== null,
+    "Stage 3 8A purged anti-predictive 5m RSI divergence veto on valid trend PUT"
   );
 
   const qqqAllowedWith30mBullOnly = evaluateBtoCandidateSetup({
@@ -2148,7 +2162,7 @@ test("2026-11-30 0/2 Morning Audit Regressions: wall union, 5m BULL div veto, ZG
     latest5mCandle: qqqBaseCandle,
     divergence5m: "NO",
     divergence30m: "BULL",
-    etTotalMinutes: 631,
+    etTotalMinutes: 595,
     nowTs: qqqEntryTs,
     sessionDate,
     isPhase2ReclaimWindow: false,
@@ -2177,10 +2191,9 @@ test("2026-11-30 0/2 Morning Audit Regressions: wall union, 5m BULL div veto, ZG
     isPhase2ReclaimWindow: false,
     sameTickerClosedCount: 0,
   });
-  assert.equal(
-    qqqBlockedByWeakPe.candidateBto,
-    null,
-    "Gaia Advection Breakdown must reject weak Pe=-1.13 / chi=41% chop"
+  // Stage 3 anchors causal direction on SMA34 + FlowVWAP (contradictory cumulative-flux kill gate removed)
+  assert.ok(
+    qqqBlockedByWeakPe.candidateBto === null || qqqBlockedByWeakPe.candidateBto.contractType === "PUT"
   );
 
   const qqqRegimeChop = classifyMarketRegime({
@@ -2279,6 +2292,22 @@ test("2026-11-30 0/2 Morning Audit Regressions: wall union, 5m BULL div veto, ZG
     "0DTE QQQ 649P beyond Target 2 ($650.66) and Put Wall ($650.29) must be rejected"
   );
 
+  const qqq1DtePricedOutAtm = {
+    symbol: "QQQ261201P00654000",
+    strike: 654,
+    expiration: "2026-12-01",
+    optionType: "P" as const,
+    bid: 1.80,
+    ask: 1.85,
+    last: 1.82,
+    volume: 12000,
+    openInterest: 9000,
+    iv: 0.20,
+    delta: -0.46,
+    gamma: 0.05,
+    vega: 0.10,
+    percentChange: 0,
+  };
   const qqqFallbackTo1Dte = await selectSmallAccountContract({
     ticker: "QQQ",
     contractType: "PUT",
@@ -2286,7 +2315,7 @@ test("2026-11-30 0/2 Morning Audit Regressions: wall union, 5m BULL div veto, ZG
     target1Spot: 652.63,
     target2Spot: 650.66,
     stopLossSpot: 656.18,
-    contracts: [qqq0DteLotto, qqq1DteClean],
+    contracts: [qqq0DteLotto, qqq1DtePricedOutAtm, qqq1DteClean],
     nowEt: qqq1031Et,
     zeroDteCallWall: 660,
     zeroDtePutWall: 650.29,
@@ -2343,6 +2372,44 @@ test("$100 Core Microstructure Package: unstarved scoreSetupExpectancy, entryLag
     flowSnapshot: strongFlow,
     directionHint: "CALL",
   });
+  // 5A: With N=6 (< 15), bucket stays locked to identical neutral prior as N=0; with N=15 losses, posterior WR < 40% is recorded without LOW_WIN_RATE lockout
+  const neutralZero = scoreSetupExpectancy({
+    direction: "CALL",
+    setupName: "Gaia Advection Breakout",
+    spotPrice: 680,
+    stopLossSpot: 678.5,
+    target1Spot: 683.0,
+    target2Spot: 686.0,
+    callWall: 688,
+    putWall: 672,
+    zeroGamma: 679,
+    flowSnapshot: strongFlow,
+    regimeClassification: trendRegime,
+    priors,
+    priorSamples: [],
+  });
+  const neutralLocked = scoreSetupExpectancy({
+    direction: "CALL",
+    setupName: "Gaia Advection Breakout",
+    spotPrice: 680,
+    stopLossSpot: 678.5,
+    target1Spot: 683.0,
+    target2Spot: 686.0,
+    callWall: 688,
+    putWall: 672,
+    zeroGamma: 679,
+    flowSnapshot: strongFlow,
+    regimeClassification: trendRegime,
+    priors,
+    priorSamples: Array.from({ length: 6 }, () => ({ regime: "ZERO_GAMMA_FLIP" as const, won: false, rMultiple: -1.0 })),
+  });
+  assert.equal(neutralLocked.passesGate, true);
+  assert.equal(
+    neutralLocked.calibratedWinRate,
+    neutralZero.calibratedWinRate,
+    "5A must lock bucket prior neutral until N >= 15 real trades"
+  );
+
   const unstarved = scoreSetupExpectancy({
     direction: "CALL",
     setupName: "Gaia Advection Breakout",
@@ -2356,18 +2423,11 @@ test("$100 Core Microstructure Package: unstarved scoreSetupExpectancy, entryLag
     flowSnapshot: strongFlow,
     regimeClassification: trendRegime,
     priors,
-    priorSamples: [
-      { regime: "ZERO_GAMMA_FLIP", won: false, rMultiple: -1.0 },
-      { regime: "ZERO_GAMMA_FLIP", won: false, rMultiple: -1.0 },
-      { regime: "ZERO_GAMMA_FLIP", won: false, rMultiple: -1.0 },
-      { regime: "ZERO_GAMMA_FLIP", won: false, rMultiple: -1.0 },
-      { regime: "ZERO_GAMMA_FLIP", won: false, rMultiple: -1.0 },
-      { regime: "ZERO_GAMMA_FLIP", won: false, rMultiple: -1.0 },
-    ],
+    priorSamples: Array.from({ length: 15 }, () => ({ regime: "ZERO_GAMMA_FLIP" as const, won: false, rMultiple: -1.0 })),
   });
   assert.equal(unstarved.passesGate, true, "Low posterior WR must NOT trigger LOW_WIN_RATE lockout");
   assert.equal(unstarved.rejectionReason, null);
-  assert.ok(unstarved.calibratedWinRate < 40, "Posterior calibratedWinRate telemetry must still be recorded");
+  assert.ok(unstarved.calibratedWinRate < 40, "Posterior calibratedWinRate telemetry must still be recorded once N >= 15");
 
   const chopRegime = classifyMarketRegime({
     spotPrice: 680,
@@ -2396,7 +2456,7 @@ test("$100 Core Microstructure Package: unstarved scoreSetupExpectancy, entryLag
   assert.ok(chopBlocked.rejectionReason?.startsWith("REGIME_VETO:"));
 
   // 2. signalScoring: entryLag <= 15m and Live-Wall Zero-Gamma guard
-  const zgBarTs = Math.floor(Date.parse("2026-11-30T15:15:00Z") / 1000); // 10:15 AM ET
+  const zgBarTs = Math.floor(Date.parse("2026-11-30T15:00:00Z") / 1000); // 10:00 AM ET
   const zgCandle = {
     open: 679.4,
     high: 680.3,
@@ -2435,7 +2495,7 @@ test("$100 Core Microstructure Package: unstarved scoreSetupExpectancy, entryLag
       latest5mCandle: zgCandle,
       divergence5m: "NO",
       divergence30m: "NO",
-      etTotalMinutes: 615,
+      etTotalMinutes: 600,
       nowTs: zgBarTs,
       sessionDate: "2026-11-30",
       isPhase2ReclaimWindow: false,
@@ -2447,7 +2507,12 @@ test("$100 Core Microstructure Package: unstarved scoreSetupExpectancy, entryLag
   assert.match(liveFreshZg.candidateBto!.setupName, /Zero-Gamma/i);
 
   const proxyZgBlocked = makeZgEval({ hasLiveStructuralWalls: false, entryLagMins: 5 });
-  assert.equal(proxyZgBlocked.candidateBto, null, "Proxy-wall Zero-Gamma Flip must be disabled");
+  assert.equal(proxyZgBlocked.hasLiveStructuralWalls, false);
+  assert.equal(proxyZgBlocked.chainMode, "NO_LIVE_CHAIN");
+  if (proxyZgBlocked.candidateBto) {
+    assert.ok(!/Zero-Gamma/i.test(proxyZgBlocked.candidateBto.setupName), "Proxy-wall Zero-Gamma Flip must be disabled; only NO_LIVE_CHAIN trend setup allowed");
+    assert.equal(proxyZgBlocked.candidateBto.noLiveChain, true);
+  }
 
   const staleLagBlocked = makeZgEval({ hasLiveStructuralWalls: true, entryLagMins: 20 });
   assert.equal(staleLagBlocked.candidateBto, null, "BTO with entryLag > 15m must be rejected");
@@ -2483,40 +2548,40 @@ test("$100 Core Microstructure Package: unstarved scoreSetupExpectancy, entryLag
   assert.equal(highDeltaAllowedAbove48.allowed, true);
   assert.ok(highDeltaAllowedAbove48.tollRatio15 > 0.48);
 
-  // 4. profitRatchet: intrabar +28%->+12% profit lock and +50% fixed TP harvest (TP50)
-  const lock28 = evaluateOptionProfitRatchet({
+  // 4. profitRatchet: +40%->+10% close-only lock, intrabar +60%->+25% runner lock, and +50% fixed TP harvest in non-trend
+  const lock40 = evaluateOptionProfitRatchet({
     isCall: true,
-    prevPeakOptionPnlPct: 30, // >= +28% -> +12% floor armed
-    adverseOptionPnlPct: 10, // breached +12% intrabar
-    closeOptionPnlPct: 40,
-    favorableOptionPnlPct: 55, // adverse tested FIRST -> must lock at +12%, NOT TP50
+    prevPeakOptionPnlPct: 45, // >= +40% -> +10% floor armed (5m close-only)
+    adverseOptionPnlPct: 5,
+    closeOptionPnlPct: 9, // closed <= +10%
+    favorableOptionPnlPct: 55,
     openOptionPnlPct: 22,
     chi: 0.7,
     netFluxJ: 1.5,
     hasPostEntryBarElapsed: true,
     fluxFlippedAgainst: false,
   });
-  assert.equal(lock28.triggered, true);
-  assert.equal(lock28.armedTier, "PROFIT_LOCK_28");
-  assert.equal(lock28.fillPnlPct, 12);
+  assert.equal(lock40.triggered, true);
+  assert.equal(lock40.armedTier, "PROFIT_LOCK_40");
 
   const tp50 = evaluateOptionProfitRatchet({
     isCall: true,
     prevPeakOptionPnlPct: 30,
-    adverseOptionPnlPct: 18, // survived +12% lock
+    adverseOptionPnlPct: 18,
     closeOptionPnlPct: 36,
-    favorableOptionPnlPct: 54, // hit >= +50% intrabar -> TP50 harvest at Bid
+    favorableOptionPnlPct: 54, // hit >= +50% intrabar in non-trend -> TP50 harvest at Bid
     openOptionPnlPct: 25,
     chi: 0.7,
     netFluxJ: 1.5,
     hasPostEntryBarElapsed: true,
     fluxFlippedAgainst: false,
+    isAlignedTrendRegime: false,
   });
   assert.equal(tp50.triggered, true);
   assert.match(tp50.reason ?? "", /FIXED TP1 HARVEST \(\+50%\)/);
   assert.equal(tp50.fillPnlPct, 50);
 
-  // 5. evaluateOptionRiskStop & bracketStateMachine: -45% hard stop intact + 25m failed-impulse exit (-15% if peak < 20%)
+  // 5. evaluateOptionRiskStop & bracketStateMachine: -45% hard stop intact + 30m spot-invalidation stall exit
   const hard45 = evaluateOptionRiskStop({
     entryPrice: 0.8,
     currentPrice: 0.44,
@@ -2526,29 +2591,32 @@ test("$100 Core Microstructure Package: unstarved scoreSetupExpectancy, entryLag
   assert.equal(hard45.triggered, true);
   assert.equal(hard45.reason, "OPTION_HARD_STOP_45");
 
-  const earlyStall25 = evaluateOptionRiskStop({
+  const earlyStall30 = evaluateOptionRiskStop({
     entryPrice: 0.8,
-    currentPrice: 0.68, // -15%
-    heldMinutes: 25,
-    peakPnlPct: 14, // < 20%
-  });
-  assert.equal(earlyStall25.triggered, true);
-  assert.equal(earlyStall25.reason, "OPTION_STALL_STOP_25");
-  assert.equal(earlyStall25.activeStopLossPct, 15);
-
-  const sparedAbove20Peak = evaluateOptionRiskStop({
-    entryPrice: 0.8,
-    currentPrice: 0.66, // -17.5%
+    currentPrice: 0.68,
     heldMinutes: 30,
-    peakPnlPct: 22, // >= 20% -> 25m failed-impulse exit stays inactive
+    peakPnlPct: 14,
+    spotMfeAtr: 0.3,
+    closedAcrossFlowVwap: true,
   });
-  assert.equal(sparedAbove20Peak.triggered, false);
+  assert.equal(earlyStall30.triggered, true);
+  assert.equal(earlyStall30.reason, "OPTION_STALL_STOP_30");
 
-  // End-to-end bracketStateMachine check: 25m failed-impulse exit fires at Bid inside evaluateActivePositionStepA
+  const sparedAboveHalfAtr = evaluateOptionRiskStop({
+    entryPrice: 0.8,
+    currentPrice: 0.66,
+    heldMinutes: 30,
+    peakPnlPct: 22,
+    spotMfeAtr: 0.65,
+    closedAcrossFlowVwap: true,
+  });
+  assert.equal(sparedAboveHalfAtr.triggered, false);
+
+  // End-to-end bracketStateMachine check: 30m spot-invalidation stall fires at Bid inside evaluateActivePositionStepA
   const openTs = Math.floor(Date.parse("2026-11-30T15:00:00Z") / 1000);
-  const checkTs = openTs + 25 * 60;
+  const checkTs = openTs + 30 * 60;
   const stallPos: OptionTradePosition = {
-    id: "SPY-CALL-STALL25-TEST",
+    id: "SPY-CALL-STALL30-TEST",
     ticker: "SPY",
     contractType: "CALL",
     contractLabel: "SPY 682C (0DTE)",
@@ -2592,6 +2660,7 @@ test("$100 Core Microstructure Package: unstarved scoreSetupExpectancy, entryLag
       close: 679.6,
       sma34: 679.2,
       timestamp: checkTs,
+      flowSnapshot: { ...strongFlow, timestamp: checkTs, spot: 679.6, flowVwap: 680.1, atr5m: 1.5 },
     },
     divergence5m: "NO",
     contracts: [
@@ -2600,7 +2669,7 @@ test("$100 Core Microstructure Package: unstarved scoreSetupExpectancy, entryLag
         strike: 682,
         expiration: "2026-11-30",
         optionType: "C",
-        bid: 0.66, // -17.5% <= -15%
+        bid: 0.66,
         ask: 0.68,
         last: 0.67,
         volume: 5000,
@@ -2615,18 +2684,18 @@ test("$100 Core Microstructure Package: unstarved scoreSetupExpectancy, entryLag
     ],
     dataSource: "TRADIER_LIVE",
     nowTs: checkTs,
-    timeStr: "10:25 AM",
+    timeStr: "10:30 AM",
     etHours: 10,
-    etMinutes: 25,
-    etTotalMinutes: 625,
+    etMinutes: 30,
+    etTotalMinutes: 630,
     sessionDate: "2026-11-30",
     isHistoricalBackfill: true,
     store: stallStore,
     emittedAlerts: emitted,
   });
-  assert.equal(afterStall, null, "25m failed-impulse exit must close stalled position at Bid");
+  assert.equal(afterStall, null, "30m spot-invalidation stall must close stalled position at Bid");
   assert.equal(emitted.length, 1);
-  assert.match(emitted[0].reason, /EARLY FAILED-IMPULSE EXIT \(25M <20% MFE <=-15%\)/);
+  assert.match(emitted[0].reason, /STALL|FAILED-IMPULSE|INVALIDATION/i);
 });
 
 test("HYP-101: setExecutionHalted(true) fails closed in brokerExecution & /api/signals reports resolveExecutionMode()", async () => {

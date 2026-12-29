@@ -25,23 +25,28 @@ import {
 } from "@/lib/gaiaSessionGuards";
 
 export const DEFAULT_HARD_OPTION_STOP_LOSS_PCT = 45;
-export const STALL_STOP_MINUTES = 25;
-export const STALL_MIN_PROFIT_PCT = 20;
-export const STALL_TIGHTENED_LOSS_PCT = 15;
+export const INITIAL_PROFIT_LOCK_TRIGGER_PCT = 40;
+export const INITIAL_PROFIT_LOCK_FLOOR_PCT = 10;
+export const RUNNER_PROTECT_TIER1_TRIGGER_PCT = 60;
+export const RUNNER_PROTECT_TIER1_FLOOR_PCT = 30;
+export const RUNNER_PROTECT_TIER2_TRIGGER_PCT = 100;
+export const RUNNER_PROTECT_TIER2_FLOOR_PCT = 60;
+export const STALL_STOP_MINUTES = 30;
+export const STALL_MIN_SPOT_MFE_ATR_MULT = 0.5;
 
 export interface OptionRiskStopEvaluation {
   triggered: boolean;
   stallTightened: boolean;
   activeStopLossPct: number;
   activeStopPrice: number;
-  reason: "OPTION_HARD_STOP_45" | "OPTION_STALL_STOP_25" | null;
+  reason: "OPTION_HARD_STOP_45" | "OPTION_STALL_STOP_30" | null;
 }
 
 /**
- * Pure deterministic option-level risk evaluator:
- * - Hard option-premium stop-loss at -45% of entry price (entry * 0.55)
- * - 4-bar (20-minute) theta-stall rule: if peak option profit has not reached +20%
- *   within 20 minutes of entry, tightens stop to -25% of entry price (entry * 0.75)
+ * Pure deterministic option-level risk evaluator (3A Hybrid Policy):
+ * - Hard intrabar option-premium stop-loss at -45% of entry price (entry * 0.55)
+ * - 30-minute spot-invalidation stall rule: triggers ONLY when heldMinutes >= 30,
+ *   underlying spot MFE < +0.5 * atr5m, AND candle closes across flowVwap.
  */
 export function evaluateOptionRiskStop(params: {
   entryPrice: number;
@@ -50,45 +55,57 @@ export function evaluateOptionRiskStop(params: {
   peakPnlPct: number;
   hardStopLossPct?: number;
   stallMinutes?: number;
-  stallMinProfitPct?: number;
-  stallTightenedLossPct?: number;
+  spotMfeAtr?: number;
+  closedAcrossFlowVwap?: boolean;
+  minSpotMfeAtrMult?: number;
 }): OptionRiskStopEvaluation {
   const {
     entryPrice,
     currentPrice,
     heldMinutes,
-    peakPnlPct,
     hardStopLossPct = DEFAULT_HARD_OPTION_STOP_LOSS_PCT,
     stallMinutes = STALL_STOP_MINUTES,
-    stallMinProfitPct = STALL_MIN_PROFIT_PCT,
-    stallTightenedLossPct = STALL_TIGHTENED_LOSS_PCT,
+    spotMfeAtr,
+    closedAcrossFlowVwap = false,
+    minSpotMfeAtrMult = STALL_MIN_SPOT_MFE_ATR_MULT,
   } = params;
 
   const safeEntry = Math.max(0.01, entryPrice);
   const pnlPct = ((currentPrice - safeEntry) / safeEntry) * 100;
-  const stallTightened =
-    heldMinutes >= stallMinutes &&
-    peakPnlPct < stallMinProfitPct &&
-    stallTightenedLossPct < hardStopLossPct;
-
-  const activeStopLossPct = stallTightened ? stallTightenedLossPct : hardStopLossPct;
-  const rawStop = Math.max(0.05, safeEntry * (1 - activeStopLossPct / 100));
+  const rawStop = Math.max(0.05, safeEntry * (1 - hardStopLossPct / 100));
   const activeStopPrice = Number((Math.round((rawStop + Number.EPSILON) * 100) / 100).toFixed(2));
 
-  if (currentPrice <= activeStopPrice || pnlPct <= -activeStopLossPct) {
+  if (currentPrice <= activeStopPrice || pnlPct <= -hardStopLossPct) {
     return {
       triggered: true,
-      stallTightened,
-      activeStopLossPct,
+      stallTightened: false,
+      activeStopLossPct: hardStopLossPct,
       activeStopPrice,
-      reason: stallTightened ? "OPTION_STALL_STOP_25" : "OPTION_HARD_STOP_45",
+      reason: "OPTION_HARD_STOP_45",
+    };
+  }
+
+  const isSpotInvalidationStall =
+    heldMinutes >= stallMinutes &&
+    typeof spotMfeAtr === "number" &&
+    Number.isFinite(spotMfeAtr) &&
+    spotMfeAtr < minSpotMfeAtrMult &&
+    closedAcrossFlowVwap;
+
+  if (isSpotInvalidationStall) {
+    return {
+      triggered: true,
+      stallTightened: true,
+      activeStopLossPct: hardStopLossPct,
+      activeStopPrice: Number(Math.max(0.01, currentPrice).toFixed(2)),
+      reason: "OPTION_STALL_STOP_30",
     };
   }
 
   return {
     triggered: false,
-    stallTightened,
-    activeStopLossPct,
+    stallTightened: false,
+    activeStopLossPct: hardStopLossPct,
     activeStopPrice,
     reason: null,
   };
@@ -103,9 +120,8 @@ export interface OcoBracketConfig {
   tp1TargetPct: number; // e.g. 30 (+30%)
   tp2TargetPct?: number; // e.g. 60 (+60%)
   stopLossMaxLossPct: number; // 45 (-45% hard loss cap) or explicit override
-  stallMinutes?: number; // Default 20 (4 bars)
-  stallMinProfitPct?: number; // Default +20%
-  stallTightenedLossPct?: number; // Default 25 (-25%)
+  stallMinutes?: number; // Default 30 (6 bars)
+  minSpotMfeAtrMult?: number; // Default 0.5 (+0.5 * atr5m)
   target1Spot: number;
   target2Spot: number;
   stopLossSpot: number;
@@ -222,7 +238,9 @@ export function evaluateOcoBrackets(params: {
   config: OcoBracketConfig;
   currentNbbo: NbboQuote;
   underlyingSpot: number;
-  candle5m?: { close: number; sma34: number } | null;
+  candle5m?: { close: number; sma34: number; flowVwap?: number; atr5m?: number } | null;
+  spotMfeAtr?: number;
+  isBarClose?: boolean;
   nowEt?: Date;
   fluxContext?: {
     netFluxJ: number;
@@ -232,7 +250,17 @@ export function evaluateOcoBrackets(params: {
     lower2Sigma?: number;
   } | null;
 }): OcoEvaluationResult {
-  const { bracket, config, currentNbbo, underlyingSpot, candle5m, nowEt, fluxContext } = params;
+  const {
+    bracket,
+    config,
+    currentNbbo,
+    underlyingSpot,
+    candle5m,
+    spotMfeAtr,
+    isBarClose = true,
+    nowEt,
+    fluxContext,
+  } = params;
   const now = nowEt ?? new Date();
 
   const totalSeconds = etSecondsOfDay(now.getTime());
@@ -264,6 +292,14 @@ export function evaluateOcoBrackets(params: {
     Number.isFinite(config.openedTs) && config.openedTs > 0
       ? Math.max(0, (Math.floor(now.getTime() / 1000) - config.openedTs) / 60)
       : 0;
+  const closedAcrossFlowVwap = Boolean(
+    isBarClose &&
+    candle5m &&
+    typeof candle5m.flowVwap === "number" &&
+    Number.isFinite(candle5m.flowVwap) &&
+    candle5m.flowVwap > 0 &&
+    (isCall ? candle5m.close < candle5m.flowVwap : candle5m.close > candle5m.flowVwap)
+  );
   const stallEval = evaluateOptionRiskStop({
     entryPrice: config.entryPrice,
     currentPrice: liveBid,
@@ -271,21 +307,36 @@ export function evaluateOcoBrackets(params: {
     peakPnlPct,
     hardStopLossPct: config.stopLossMaxLossPct,
     stallMinutes: config.stallMinutes ?? STALL_STOP_MINUTES,
-    stallMinProfitPct: config.stallMinProfitPct ?? STALL_MIN_PROFIT_PCT,
-    stallTightenedLossPct: config.stallTightenedLossPct ?? STALL_TIGHTENED_LOSS_PCT,
+    spotMfeAtr,
+    closedAcrossFlowVwap,
+    minSpotMfeAtrMult: config.minSpotMfeAtrMult ?? STALL_MIN_SPOT_MFE_ATR_MULT,
   });
   if (stallEval.stallTightened && !updatedBracket.stallTightened) {
     updatedBracket.stallTightened = true;
     updatedBracket.hardStopPrice = Math.max(updatedBracket.hardStopPrice, stallEval.activeStopPrice);
   }
 
-  // 1. Arm Trailing Breakeven Stop if position gains >= 18%
-  if (!updatedBracket.isTrailingBreakevenArmed && pnlPct >= 18) {
+  // 3A Hybrid Profit Protection:
+  // - Initial lock (+40% -> +10% floor) arms on 5m bar close only (eliminates hair-trigger +18% BE)
+  // - Runner tiers (>= +60% -> +30% floor, >= +100% -> +60% floor) protect intrabar
+  if (peakPnlPct >= RUNNER_PROTECT_TIER2_TRIGGER_PCT) {
+    const tier2Floor = Number((config.entryPrice * (1 + RUNNER_PROTECT_TIER2_FLOOR_PCT / 100)).toFixed(2));
     updatedBracket.isTrailingBreakevenArmed = true;
-    updatedBracket.hardStopPrice = Math.max(updatedBracket.hardStopPrice, updatedBracket.breakevenStopPrice);
+    updatedBracket.breakevenStopPrice = Math.max(updatedBracket.breakevenStopPrice, tier2Floor);
+    updatedBracket.hardStopPrice = Math.max(updatedBracket.hardStopPrice, tier2Floor);
+  } else if (peakPnlPct >= RUNNER_PROTECT_TIER1_TRIGGER_PCT) {
+    const tier1Floor = Number((config.entryPrice * (1 + RUNNER_PROTECT_TIER1_FLOOR_PCT / 100)).toFixed(2));
+    updatedBracket.isTrailingBreakevenArmed = true;
+    updatedBracket.breakevenStopPrice = Math.max(updatedBracket.breakevenStopPrice, tier1Floor);
+    updatedBracket.hardStopPrice = Math.max(updatedBracket.hardStopPrice, tier1Floor);
+  } else if (isBarClose && !updatedBracket.isTrailingBreakevenArmed && peakPnlPct >= INITIAL_PROFIT_LOCK_TRIGGER_PCT) {
+    const initialLockFloor = Number((config.entryPrice * (1 + INITIAL_PROFIT_LOCK_FLOOR_PCT / 100)).toFixed(2));
+    updatedBracket.isTrailingBreakevenArmed = true;
+    updatedBracket.breakevenStopPrice = Math.max(updatedBracket.breakevenStopPrice, initialLockFloor);
+    updatedBracket.hardStopPrice = Math.max(updatedBracket.hardStopPrice, initialLockFloor);
   }
   if (updatedBracket.status === "PARTIAL_TP1_FILLED" && config.contractsQty === 1) {
-    const runnerFloor = Number((config.entryPrice * 1.10).toFixed(2));
+    const runnerFloor = Number((config.entryPrice * (1 + INITIAL_PROFIT_LOCK_FLOOR_PCT / 100)).toFixed(2));
     if (liveBid > runnerFloor) {
       updatedBracket.breakevenStopPrice = Math.max(updatedBracket.breakevenStopPrice, runnerFloor);
       updatedBracket.hardStopPrice = Math.max(updatedBracket.hardStopPrice, runnerFloor);
@@ -464,9 +515,9 @@ export function evaluateOcoBrackets(params: {
       action: isBreakeven ? "EXIT_BREAKEVEN" : "EXIT_STOP_LOSS",
       triggered: true,
       reason: isBreakeven
-        ? `BREAKEVEN STOP HIT · SELL @ $${liveBid.toFixed(2)} (${pnlPct >= 0 ? "+" : ""}${pnlPct}%)`
-        : stallEval.reason === "OPTION_STALL_STOP_25"
-          ? `STALL STOP LOSS HIT (-${stallEval.activeStopLossPct}% ${STALL_STOP_MINUTES}M THETA CAP) · SELL @ $${liveBid.toFixed(2)} (${pnlPct}%)`
+        ? `PROFIT LOCK STOP HIT · SELL @ $${liveBid.toFixed(2)} (${pnlPct >= 0 ? "+" : ""}${pnlPct}%)`
+        : stallEval.reason === "OPTION_STALL_STOP_30"
+          ? `STALL STOP LOSS HIT (${STALL_STOP_MINUTES}M SPOT INVALIDATION <+${STALL_MIN_SPOT_MFE_ATR_MULT} ATR + VWAP CROSS) · SELL @ $${liveBid.toFixed(2)} (${pnlPct}%)`
           : `HARD STOP LOSS HIT (-${stallEval.activeStopLossPct}% MAX LOSS) · SELL @ $${liveBid.toFixed(2)} (${pnlPct}%)`,
       exitPrice: liveBid,
       pnlPct,

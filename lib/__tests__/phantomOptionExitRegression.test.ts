@@ -422,8 +422,8 @@ test("4. [ CALL LOG ] & pnlAccounting reconcile optionAsk ($0.88) -> closedOptio
 
 test("5. Zero Shadow Ledger blocks QQQ 636P phantom $2.43 (+182.6%) gain on adverse underlying rally ($638.99 -> $639.65)", () => {
   const sessionDate = "2026-11-24";
-  const openTs = 1795545670; // 1:41:10 PM ET
-  const exitTs = 1795545691; // 1:41:31 PM ET (+21s)
+  const openTs = Math.floor(Date.parse("2026-11-24T14:50:10Z") / 1000); // 09:50:10 AM ET (inside < 10:05 ET opening-drive entry window)
+  const exitTs = openTs + 21; // 09:50:31 AM ET (+21s)
 
   const entryChain: NormalizedOptionContract[] = [
     {

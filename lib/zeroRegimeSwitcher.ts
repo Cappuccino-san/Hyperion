@@ -110,6 +110,7 @@ export function evaluateZeroRegimeSwitcher(
 
   for (const sess of priorSessions) {
     for (const p of sess.closedPositions || []) {
+      if (p.originBackfill === true) continue;
       if (p.ticker && p.ticker.trim().toUpperCase() !== sym) continue;
       const r = computePositionR(p);
       if (isFadeSetupName(p.setupName)) {
@@ -131,11 +132,7 @@ export function evaluateZeroRegimeSwitcher(
   const dte1Stats = buildBucket(dte1Rs);
 
   const rawPe = input.flowSnapshot?.pecletNumber ?? 0;
-  const impPe = input.flowSnapshot?.impulsePeclet ?? rawPe;
-  const absPeclet = Math.max(Math.abs(rawPe), Math.abs(impPe));
-  const impChi = input.flowSnapshot?.impulseChi ?? input.flowSnapshot?.ceilingShareChi ?? 0.5;
-  const impulseConviction = Math.abs(2 * impChi - 1); // 0 = neutral 50%, 1 = extreme 0%/100%
-  const isCoarseStrikeGrid = strikeStepPct >= 0.28; // e.g., $1 strike grid on sub-$355 ETFs (IWM ~0.38%)
+  const absPeclet = Math.abs(rawPe);
 
   if (input.baseShouldStandAside || input.baseRegime === "LOW_EDGE_CHOP") {
     return {
@@ -153,42 +150,10 @@ export function evaluateZeroRegimeSwitcher(
     };
   }
 
-  // Rolling [D-10, D-1] Toll Gate: if >= 3 prior trades exist with negative total expectancy AND weak current advection (< 2.0) after 10:15 ET
-  const totalPriorTrades = followStats.trades + fadeStats.trades;
-  const combinedAvgR =
-    totalPriorTrades > 0
-      ? (followStats.avgR * followStats.trades + fadeStats.avgR * fadeStats.trades) /
-        totalPriorTrades
-      : 0;
-  if (totalPriorTrades >= 3 && combinedAvgR < -0.15 && input.etMins >= 615 && absPeclet < 2.0) {
-    const vetoReason = `Zero Toll Gate: trailing [D-10,D-1] E[R]=${combinedAvgR.toFixed(2)}R with weak advection (|Pe|=${absPeclet.toFixed(2)})`;
-    return {
-      mode: "SIT_OUT",
-      modeReason: vetoReason,
-      preferredDte: "NONE",
-      tollShieldActive: true,
-      tollGateCleared: false,
-      strikeStepPct,
-      followStats,
-      fadeStats,
-      dte0Stats,
-      dte1Stats,
-      standAsideVetoReason: vetoReason,
-    };
-  }
-
-  // 1DTE Decay Shield routing
-  let preferredDte: "0DTE" | "1-2DTE" | "NONE" = input.basePreferredDte;
-  let tollShieldActive = false;
-  if (preferredDte === "0DTE") {
-    if (isCoarseStrikeGrid && input.etMins >= 605 && absPeclet < 3.2) {
-      preferredDte = "1-2DTE";
-      tollShieldActive = true;
-    } else if (dte0Stats.trades >= 2 && dte0Stats.avgR < -0.1 && input.etMins >= 660 && absPeclet < 2.4) {
-      preferredDte = "1-2DTE";
-      tollShieldActive = true;
-    }
-  }
+  // 1A Uniform 1-2DTE Routing Policy:
+  // Align preferred DTE strictly to "1-2DTE" across all active regimes (zero 0DTE preference).
+  const preferredDte: "0DTE" | "1-2DTE" | "NONE" = "1-2DTE";
+  const tollShieldActive = input.basePreferredDte === "0DTE";
 
   // Adaptive Mode Selection (`FOLLOW` vs `FADE`)
   let mode: ZeroOperatingMode =

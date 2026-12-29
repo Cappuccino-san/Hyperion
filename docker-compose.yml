@@ -18,6 +18,7 @@ services:
       - PORT=3000
       - HOSTNAME=0.0.0.0
       - HYPERION_EXECUTION_ROLE=leader
+      - HYPERION_EXECUTION_MODE=${HYPERION_EXECUTION_MODE:-PAPER_SHADOW}
       - HYPERION_ADMIN_TOKEN=${HYPERION_ADMIN_TOKEN:-}
     volumes:
       - ./.cache:/app/.cache

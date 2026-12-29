@@ -3,12 +3,19 @@ import { getTickerPreset } from "@/lib/tickerPresets";
 import {
   evaluateTradeSignals,
   evaluateAllActivePositions,
+  evaluateBtoCandidatePreview,
   fetchLiveCboeOptions,
   fetchLive5mCandleAndDivergence,
   flushPendingDiscordAlerts,
   getCachedSpotPrice,
   loadTradeStore,
+  rankCrossTickerCandidatesByNetEv,
+  recordIdleFlowTelemetry,
+  type BtoCandidatePreviewResult,
+  type CrossTickerNetEvCandidate,
+  type TradeEvaluationParams,
 } from "@/lib/tradeSignalEngine";
+import { resolveExecutionMode } from "@/lib/brokerExecution";
 import {
   computeOptionsAnalytics,
   deriveTacticalStructuralLevels,
@@ -16,17 +23,36 @@ import {
 } from "@/lib/optionsExposure";
 import {
   evaluateAndPersistSessionPlaybook,
+  evaluateDealerFlowTapeGraduation,
+  evaluateLiveCircuitBreaker,
+  evaluatePromotionReadiness,
   runPostMarketAttribution,
   shouldRefreshSupervisorCheckpoint,
+  type DealerFlowTapeGraduationReport,
+  type LiveCircuitBreakerDecision,
+  type PromotionReadinessReport,
 } from "@/lib/agenticSupervisor";
 import {
+  flushPersistenceWrites,
   readAlphaPriorsSync,
   readHistoricalSessions,
   readSupervisorPolicySync,
 } from "@/lib/persistenceStore";
+import {
+  MORNING_ENTRY_CUTOFF_EXCLUSIVE_MINS,
+  evaluatePortfolioGovernor,
+} from "@/lib/execution/portfolioGovernor";
+import type { DailyTradeStore, ExecutionMode } from "@/lib/execution/types";
 import { getMergedIntradayHistory } from "@/lib/intradayHistory";
 import { computeCanonicalPdeSeries } from "@/lib/flowGammaVwap";
-import { getEtClockParts, getSessionBoundsEt } from "@/lib/gaiaSessionGuards";
+import { getEtClockParts, getSessionBoundsEt, type SessionBoundsEt } from "@/lib/gaiaSessionGuards";
+
+export {
+  evaluateBtoCandidatePreview,
+  rankCrossTickerCandidatesByNetEv,
+  type BtoCandidatePreviewResult,
+  type CrossTickerNetEvCandidate,
+};
 import { evaluateZeroFlowFilter } from "@/lib/zeroFlowFilter";
 import { evaluateZeroShadowTick } from "@/lib/zeroShadowLedger";
 import {
@@ -36,8 +62,48 @@ import {
 import {
   acquireCrossProcessExecutionLease,
   getExecutionRole,
+  isNonLeaderRole,
   releaseCrossProcessExecutionLease,
+  type ExecutionRole,
 } from "@/lib/executionLease";
+
+function resolveDaemonExecutionRole(): ExecutionRole {
+  const role = getExecutionRole();
+  if (role === "auto" && process.env.NODE_ENV === "development") {
+    return "follower";
+  }
+  return role;
+}
+
+export function getRuntimeExecutionMode(
+  env: Record<string, string | undefined> = process.env
+): ExecutionMode {
+  const botState = getBotState();
+  if (botState.runtimeExecutionModeOverride === "PAPER_SHADOW") {
+    return "PAPER_SHADOW";
+  }
+  return resolveExecutionMode(env);
+}
+
+export function resetRuntimeExecutionModeOverride(): void {
+  const botState = getBotState();
+  botState.runtimeExecutionModeOverride = null;
+  botState.circuitBreakerDemotedAtMs = undefined;
+  botState.circuitBreakerDemotionReason = null;
+  botState.lastCircuitBreaker = null;
+  botState.lastPromotionReadiness = null;
+  botState.lastDealerFlowTapeGraduation = null;
+  botState.lastGovernanceEvalDateEt = null;
+  botState.lastGovernanceEvalAtMs = 0;
+}
+
+function resolveLiveExecutionMode(): ExecutionMode {
+  return getRuntimeExecutionMode();
+}
+
+function isPastEntryCutoff(etMins: number, bounds: SessionBoundsEt): boolean {
+  return etMins >= Math.min(MORNING_ENTRY_CUTOFF_EXCLUSIVE_MINS, bounds.entryCutoffMins);
+}
 
 const POLL_INTERVAL_MS = 20_000; // 20 seconds during RTH
 export const DEFAULT_WATCH_TICKERS = ["SPY", "QQQ"] as const;
@@ -59,6 +125,7 @@ interface LiveBotGlobalState {
   isExecutionHalted?: boolean;
   isEvaluatingLiveBar: boolean;
   lockAcquiredAtMs: number;
+  lastLockRefreshAtMs?: number;
   lockToken: number;
   lockWaiters?: Set<() => void>;
   startedAtMs: number;
@@ -68,6 +135,14 @@ interface LiveBotGlobalState {
   sessionDateEt: string;
   dispatchedCount: number;
   activeTrackedTickers: Map<string, number>;
+  runtimeExecutionModeOverride?: ExecutionMode | null;
+  circuitBreakerDemotedAtMs?: number;
+  circuitBreakerDemotionReason?: string | null;
+  lastCircuitBreaker?: LiveCircuitBreakerDecision | null;
+  lastPromotionReadiness?: PromotionReadinessReport | null;
+  lastDealerFlowTapeGraduation?: DealerFlowTapeGraduationReport | null;
+  lastGovernanceEvalDateEt?: string | null;
+  lastGovernanceEvalAtMs?: number;
 }
 
 declare global {
@@ -134,7 +209,7 @@ function getBotState(): LiveBotGlobalState {
 
 function scheduleAlignedMocTick(): void {
   const botState = getBotState();
-  if (botState.isStopped || getExecutionRole() === "observer") return;
+  if (botState.isStopped || isNonLeaderRole(resolveDaemonExecutionRole())) return;
 
   if (botState.mocTimerId) {
     clearTimeout(botState.mocTimerId);
@@ -181,7 +256,7 @@ export function registerActiveTrackedTicker(rawTicker?: string): string[] {
   if (!botState.activeTrackedTickers) {
     botState.activeTrackedTickers = new Map(DEFAULT_WATCH_TICKERS.map((t) => [t, now]));
   }
-  // Strictly lock autonomous enrollment to DEFAULT_WATCH_TICKERS (SPY & QQQ only)
+  // Strictly lock autonomous enrollment to DEFAULT_WATCH_TICKERS (SPY, QQQ, and IWM only)
   if (sym && isAllowedAutonomousTicker(sym)) {
     botState.activeTrackedTickers.set(sym, now);
   }
@@ -252,17 +327,19 @@ export function isEvaluatingLiveBar(): boolean {
 
 export function acquireBarEvaluationLock(): number {
   const state = getBotState();
-  if (getExecutionRole() === "observer") {
-    state.lastStatus = "OBSERVER_MODE";
+  const effectiveRole = resolveDaemonExecutionRole();
+  if (isNonLeaderRole(effectiveRole)) {
+    state.lastStatus = effectiveRole === "follower" ? "FOLLOWER_MODE" : "OBSERVER_MODE";
     return 0;
   }
 
   const nowMs = Date.now();
-  if (state.isEvaluatingLiveBar && nowMs - state.lockAcquiredAtMs < 30_000) {
+  const lastLockActivityMs = Math.max(state.lockAcquiredAtMs || 0, state.lastLockRefreshAtMs || 0);
+  if (state.isEvaluatingLiveBar && nowMs - lastLockActivityMs < 30_000) {
     return 0;
   }
   if (state.inFlightTickPromise) {
-    if (nowMs - state.lockAcquiredAtMs < 30_000) {
+    if (nowMs - lastLockActivityMs < 30_000) {
       return 0;
     }
     try {
@@ -272,14 +349,19 @@ export function acquireBarEvaluationLock(): number {
     state.isPolling = false;
   }
 
-  const lease = acquireCrossProcessExecutionLease({ nowMs });
+  const lease = acquireCrossProcessExecutionLease({ nowMs, forceRole: effectiveRole });
   if (!lease.acquired) {
-    state.lastStatus = lease.role === "observer" ? "OBSERVER_MODE" : "LEASE_HELD_BY_PEER";
+    state.lastStatus = isNonLeaderRole(lease.role)
+      ? lease.role === "follower"
+        ? "FOLLOWER_MODE"
+        : "OBSERVER_MODE"
+      : "LEASE_HELD_BY_PEER";
     return 0;
   }
 
   state.isEvaluatingLiveBar = true;
   state.lockAcquiredAtMs = nowMs;
+  state.lastLockRefreshAtMs = nowMs;
   state.lockToken = (state.lockToken || 0) + 1;
   return state.lockToken;
 }
@@ -288,7 +370,7 @@ export async function acquireBarEvaluationLockWithWait(
   timeoutMs: number = 2500,
   signal?: AbortSignal
 ): Promise<number> {
-  if (getExecutionRole() === "observer") {
+  if (isNonLeaderRole(resolveDaemonExecutionRole())) {
     return 0;
   }
   const immediate = acquireBarEvaluationLock();
@@ -332,7 +414,8 @@ export function refreshBarEvaluationLock(token?: number): void {
   if (typeof token === "number" && token > 0 && state.lockToken === token && state.isEvaluatingLiveBar) {
     const nowMs = Date.now();
     state.lockAcquiredAtMs = nowMs;
-    acquireCrossProcessExecutionLease({ nowMs });
+    state.lastLockRefreshAtMs = nowMs;
+    acquireCrossProcessExecutionLease({ nowMs, forceRole: resolveDaemonExecutionRole() });
   }
 }
 
@@ -348,6 +431,7 @@ export function releaseBarEvaluationLock(token?: number): void {
   }
   state.isEvaluatingLiveBar = false;
   state.lockAcquiredAtMs = 0;
+  state.lastLockRefreshAtMs = 0;
   if (state.lockWaiters && state.lockWaiters.size > 0) {
     for (const wake of Array.from(state.lockWaiters)) {
       wake();
@@ -435,8 +519,9 @@ export async function ensureMocCutoffForRemainingPositions(
 
 export async function runLiveBotTick(): Promise<void> {
   const botState = getBotState();
-  if (getExecutionRole() === "observer") {
-    botState.lastStatus = "OBSERVER_MODE";
+  const effectiveRole = resolveDaemonExecutionRole();
+  if (isNonLeaderRole(effectiveRole)) {
+    botState.lastStatus = effectiveRole === "follower" ? "FOLLOWER_MODE" : "OBSERVER_MODE";
     return;
   }
   if (botState.isExecutionHalted) {
@@ -470,11 +555,9 @@ export async function runLiveBotTick(): Promise<void> {
     const pendingAttributionTickers = DEFAULT_WATCH_TICKERS.filter(
       (sym) => currentPriors.lastAttributionDateByTicker?.[sym] !== startClock.etDate
     );
-    if (
-      startClock.isWeekday &&
-      startClock.etMins >= startBounds.rthCloseMins + 5 &&
-      pendingAttributionTickers.length > 0
-    ) {
+    const shouldRunPostMarket =
+      startClock.isWeekday && startClock.etMins >= startBounds.rthCloseMins + 5;
+    if (shouldRunPostMarket && pendingAttributionTickers.length > 0) {
       try {
         let attributedAny = false;
         for (const sym of pendingAttributionTickers) {
@@ -525,7 +608,10 @@ export async function runLiveBotTick(): Promise<void> {
                 : undefined,
           });
           const tickerClosed = (initialStore.closedPositions || []).filter(
-            (p) => p.ticker === sym || (sym === "SPY" && p.ticker === "SPXW")
+            (p) =>
+              p &&
+              p.originBackfill !== true &&
+              (p.ticker === sym || (sym === "SPY" && p.ticker === "SPXW"))
           );
           await runPostMarketAttribution({
             sessionDate: startClock.etDate,
@@ -547,6 +633,13 @@ export async function runLiveBotTick(): Promise<void> {
         console.warn("[LiveBotDaemon] Post-market attribution failed:", attrErr);
       }
     }
+    if (shouldRunPostMarket && botState.lastGovernanceEvalDateEt !== startClock.etDate) {
+      try {
+        await runPostMarketGovernanceChecks({ sessionDate: startClock.etDate });
+      } catch (govErr) {
+        console.warn("[LiveBotDaemon] Post-market governance check failed:", govErr);
+      }
+    }
     releaseBarEvaluationLock(lockToken);
     if (!botState.isStopped && botState.lastStatus !== "POST_MARKET_ATTRIBUTED") {
       botState.lastStatus = "OUTSIDE_RTH";
@@ -554,7 +647,7 @@ export async function runLiveBotTick(): Promise<void> {
     return;
   }
 
-  if (rthOpen && !hasStrandedOpen && startClock.etMins > startBounds.entryCutoffMins) {
+  if (rthOpen && !hasStrandedOpen && isPastEntryCutoff(startClock.etMins, startBounds)) {
     if (hasWebhook) {
       await flushPendingDiscordAlerts({ webhookUrl }).catch(() => 0);
     }
@@ -688,7 +781,7 @@ export async function runLiveBotTick(): Promise<void> {
       }
 
       const nowClock = getEtClockNow();
-      if (nowClock.etMins > todayBounds.entryCutoffMins) {
+      if (isPastEntryCutoff(nowClock.etMins, todayBounds)) {
         void triggerDealerFlowTapeSweep().catch(() => {});
         if (hasWebhook) {
           await flushPendingDiscordAlerts({ webhookUrl, signal: controller.signal }).catch(() => 0);
@@ -700,58 +793,35 @@ export async function runLiveBotTick(): Promise<void> {
       const nowTs = Math.floor(Date.now() / 1000);
       const trackedTickers = getActiveTrackedTickers();
       let evaluatedAny = false;
+      interface StagedCrossTickerCandidate extends BtoCandidatePreviewResult {
+        evalParams: TradeEvaluationParams;
+      }
+      const stagedCandidates: StagedCrossTickerCandidate[] = [];
+      const evaluatedIdleSnapshots: Array<{
+        ticker: string;
+        spotPrice: number;
+        latest5mCandle: TradeEvaluationParams["latest5mCandle"];
+      }> = [];
+      let blockedReasonStatus: string | null = null;
+
+      // 4B Phase 1: Evaluate all allowed tickers (SPY, QQQ, IWM) in non-mutating preview mode
       for (const ticker of trackedTickers) {
         if (controller.signal.aborted || botState.isStopped) break;
         if (!isAllowedAutonomousTicker(ticker)) continue;
         refreshBarEvaluationLock(lockToken);
         const currentStore = loadTradeStore();
-        if (Object.keys(currentStore.activePositions || {}).length > 0) break;
         const posKey = ticker === "SPXW" || ticker === "SPX" ? "SPY" : ticker;
-        const sameTickerClosed = (currentStore.closedPositions || []).filter(
-          (p) => p.ticker === ticker || p.ticker === posKey
-        );
-        if (sameTickerClosed.length >= 4) continue;
-        if (sameTickerClosed.length >= 1) {
-          const callsToday = sameTickerClosed.filter((p) => p.contractType === "CALL").length;
-          const putsToday = sameTickerClosed.filter((p) => p.contractType === "PUT").length;
-          const lossesToday = sameTickerClosed.filter(
-            (p) => typeof p.pnlOptionPct === "number" && p.pnlOptionPct < 0
-          ).length;
-          const realizedPnlDollars = sameTickerClosed.reduce((acc, p) => {
-            const outlay =
-              typeof p.totalOutlay === "number" && p.totalOutlay > 0
-                ? p.totalOutlay
-                : (p.optionAsk || p.btoOptionMid || 0.7) * 100;
-            const pct = typeof p.pnlOptionPct === "number" ? p.pnlOptionPct : 0;
-            return acc + (outlay * pct) / 100;
-          }, 0);
-          if (lossesToday >= 2 || realizedPnlDollars <= -75 || (callsToday >= 2 && putsToday >= 2)) {
-            continue;
+        const govDecision = evaluatePortfolioGovernor({
+          store: currentStore,
+          nowTs,
+          etTotalMinutes: nowClock.etMins,
+          sessionDate: todayStr,
+        });
+        if (!govDecision.canOpenNewPosition) {
+          if (govDecision.hasActiveSlot || govDecision.isKillSwitchHit) {
+            break;
           }
-          const lastClosed = sameTickerClosed.reduce((a, b) =>
-            (b.closedTs ?? 0) >= (a.closedTs ?? 0) ? b : a
-          );
-          const isShakeout =
-            sameTickerClosed.length === 1 &&
-            typeof lastClosed.pnlOptionPct === "number" &&
-            lastClosed.pnlOptionPct >= 0 &&
-            lastClosed.pnlOptionPct < 25 &&
-            /RATCHET|BREAKEVEN/i.test(lastClosed.exitReason || "");
-          const isWinCont =
-            !(callsToday >= 1 && putsToday >= 1) &&
-            typeof lastClosed.pnlOptionPct === "number" &&
-            lastClosed.pnlOptionPct >= 25 &&
-            nowClock.etMins >= 630 &&
-            ((lastClosed.contractType === "CALL" && callsToday < 2) ||
-              (lastClosed.contractType === "PUT" && putsToday < 2));
-          const minCooldownSec = isShakeout || isWinCont ? 900 : 1800;
-          if (
-            !lastClosed?.closedTs ||
-            nowTs - lastClosed.closedTs < minCooldownSec ||
-            (!isShakeout && nowClock.etMins < 630)
-          ) {
-            continue;
-          }
+          continue;
         }
         evaluatedAny = true;
 
@@ -918,10 +988,14 @@ export async function runLiveBotTick(): Promise<void> {
           }
         }
 
+        evaluatedIdleSnapshots.push({
+          ticker,
+          spotPrice: resolvedSpot,
+          latest5mCandle: enrichedCandle,
+        });
+
         if (effectivePolicy?.standAsideVetoReason) {
-          if (!botState.isStopped) {
-            botState.lastStatus = "SUPERVISOR_STAND_ASIDE";
-          }
+          blockedReasonStatus = "SUPERVISOR_STAND_ASIDE";
           continue;
         }
 
@@ -930,14 +1004,13 @@ export async function runLiveBotTick(): Promise<void> {
           resolvedSpot > 0 && cboeCachedSpot > 0
             ? Math.abs(resolvedSpot - cboeCachedSpot) / resolvedSpot
             : 0;
-        if (contracts.length === 0 || resolvedSpot <= 0 || spotLagPct > 0.015) {
-          if (!botState.isStopped) {
-            botState.lastStatus = "STALE_QUOTE_BTO_BLOCKED";
-          }
+        if (contracts.length === 0 || resolvedSpot <= 0 || spotLagPct > 0.0035) {
+          blockedReasonStatus = "STALE_QUOTE_BTO_BLOCKED";
           continue;
         }
 
-        const res = await evaluateTradeSignals({
+        const hasLiveStructuralWalls = Boolean(resolvedLevels?.hasLiveStructuralWalls);
+        const evalParams: TradeEvaluationParams = {
           ticker,
           spotPrice: resolvedSpot,
           callWall: resolvedLevels?.callWall ?? 0,
@@ -952,6 +1025,9 @@ export async function runLiveBotTick(): Promise<void> {
           allExpKing: resolvedLevels?.kingNode?.allExpKing,
           bookCenter: resolvedLevels?.bookCenter ?? resolvedLevels?.zeroGamma ?? 0,
           netGex: resolvedLevels?.netGexMillions,
+          hasLiveStructuralWalls,
+          chainMode: hasLiveStructuralWalls ? "LIVE_GEX" : "NO_LIVE_CHAIN",
+          executionMode: resolveLiveExecutionMode(),
           contracts,
           contractsAlreadyAnchored: true,
           latest5mCandle: enrichedCandle,
@@ -959,18 +1035,52 @@ export async function runLiveBotTick(): Promise<void> {
           divergence30m,
           webhookUrl,
           signal: controller.signal,
-        });
+        };
 
+        const preview = await evaluateBtoCandidatePreview(evalParams);
+        if (preview.eligible) {
+          stagedCandidates.push({
+            ...preview,
+            evalParams,
+          });
+        }
+      }
+
+      // 4B Phase 2: Sort eligible candidates strictly by highest taylorNetEv and commit #1 winner
+      const rankedCandidates = rankCrossTickerCandidatesByNetEv(stagedCandidates);
+      let committedWinnerTicker: string | null = null;
+      if (rankedCandidates.length > 0 && !controller.signal.aborted && !botState.isStopped) {
+        const winner = rankedCandidates[0];
+        if (rankedCandidates.length > 1) {
+          console.log(
+            `[LiveBotDaemon] 4B Cross-Ticker NetEV Winner: ${winner.ticker} (NetEV=${winner.netEv.toFixed(
+              4
+            )}) over ${rankedCandidates
+              .slice(1)
+              .map((c) => `${c.ticker}:${c.netEv.toFixed(4)}`)
+              .join(", ")}`
+          );
+        }
+        refreshBarEvaluationLock(lockToken);
+        const res = await evaluateTradeSignals(winner.evalParams);
+        committedWinnerTicker = winner.ticker;
         if (res.emittedAlerts && res.emittedAlerts.length > 0) {
           botState.dispatchedCount += res.emittedAlerts.filter(
             (a) => !a.isHistoricalBackfill && hasWebhook
           ).length;
         }
+      }
 
-        const refreshedStore = loadTradeStore();
-        if (Object.keys(refreshedStore.activePositions || {}).length > 0) {
-          break;
-        }
+      // Persist causal flow-trigger & spot telemetry for non-winning tickers evaluated on this bar
+      for (const snap of evaluatedIdleSnapshots) {
+        if (controller.signal.aborted || botState.isStopped) break;
+        const normSnapKey = snap.ticker === "SPXW" || snap.ticker === "SPX" ? "SPY" : snap.ticker;
+        if (committedWinnerTicker && normSnapKey === committedWinnerTicker) continue;
+        recordIdleFlowTelemetry({
+          ticker: snap.ticker,
+          spotPrice: snap.spotPrice,
+          latest5mCandle: snap.latest5mCandle,
+        });
       }
 
       // Non-blocking background dealer-flow tape sweep (SPY, QQQ, IWM; deduped 60s; zero execution latency impact)
@@ -985,7 +1095,9 @@ export async function runLiveBotTick(): Promise<void> {
           ? "TIMEOUT_ABORTED"
           : !evaluatedAny
             ? "LOCKED_FOR_DAY"
-            : "ACTIVE_OK";
+            : rankedCandidates.length === 0 && blockedReasonStatus
+              ? blockedReasonStatus
+              : "ACTIVE_OK";
       }
     } catch (err) {
       if (!botState.isStopped) {
@@ -1022,8 +1134,9 @@ export async function runLiveBotTick(): Promise<void> {
 
 export function ensureLiveBotRunning(): { running: boolean; pollCount: number; lastStatus: string } {
   const botState = getBotState();
-  if (getExecutionRole() === "observer") {
-    botState.lastStatus = "OBSERVER_MODE";
+  const effectiveRole = resolveDaemonExecutionRole();
+  if (isNonLeaderRole(effectiveRole)) {
+    botState.lastStatus = effectiveRole === "follower" ? "FOLLOWER_MODE" : "OBSERVER_MODE";
     return {
       running: false,
       pollCount: botState.pollCount,
@@ -1094,13 +1207,22 @@ if (
   !globalForShutdownHooks.__hyperionShutdownHooksRegistered
 ) {
   globalForShutdownHooks.__hyperionShutdownHooksRegistered = true;
-  const handleSignal = (signal: string) => {
+  const handleSignal = async (signal: string) => {
     stopLiveBot();
-    console.log(`[LIVE-BOT-DAEMON] Cleanly halted background poller on ${signal}.`);
+    try {
+      await flushPersistenceWrites(3_000);
+    } catch {
+      // Non-fatal during shutdown
+    }
+    console.log(`[LIVE-BOT-DAEMON] Cleanly halted background poller & flushed persistence on ${signal}.`);
   };
 
-  process.once("SIGTERM", () => handleSignal("SIGTERM"));
-  process.once("SIGINT", () => handleSignal("SIGINT"));
+  process.once("SIGTERM", () => {
+    void handleSignal("SIGTERM");
+  });
+  process.once("SIGINT", () => {
+    void handleSignal("SIGINT");
+  });
 }
 
 export function isExecutionHalted(): boolean {
@@ -1118,11 +1240,205 @@ export function setExecutionHalted(halted: boolean): boolean {
   return Boolean(botState.isExecutionHalted);
 }
 
+export interface PostMarketGovernanceSnapshot {
+  evaluatedAt: string;
+  sessionDate: string;
+  executionMode: ExecutionMode;
+  demotedToPaperShadow: boolean;
+  demotionReason: string | null;
+  dealerFlowTapeGraduation: DealerFlowTapeGraduationReport;
+  circuitBreaker: LiveCircuitBreakerDecision & {
+    demotedToPaperShadow: boolean;
+    demotedAtMs?: number;
+  };
+  promotionReadiness: PromotionReadinessReport & {
+    sessions: number;
+    targetSessions: number;
+    trades: number;
+    targetTrades: number;
+    realizedE_R: number;
+    realizedWrPct: number;
+  };
+}
+
+function buildGovernanceSnapshotPayload(params: {
+  sessionDate: string;
+  executionMode: ExecutionMode;
+  demotedToPaperShadow: boolean;
+  demotedAtMs?: number;
+  demotionReason: string | null;
+  dealerFlowTapeGraduation: DealerFlowTapeGraduationReport;
+  circuitBreaker: LiveCircuitBreakerDecision;
+  promotionReadiness: PromotionReadinessReport;
+}): PostMarketGovernanceSnapshot {
+  const {
+    sessionDate,
+    executionMode,
+    demotedToPaperShadow,
+    demotedAtMs,
+    demotionReason,
+    dealerFlowTapeGraduation,
+    circuitBreaker,
+    promotionReadiness,
+  } = params;
+  const effectiveTripped = Boolean(circuitBreaker.tripped || demotedToPaperShadow);
+  const effectiveReason = demotionReason ?? circuitBreaker.reason ?? null;
+
+  return {
+    evaluatedAt: new Date().toISOString(),
+    sessionDate,
+    executionMode,
+    demotedToPaperShadow,
+    demotionReason: effectiveReason,
+    dealerFlowTapeGraduation,
+    circuitBreaker: {
+      ...circuitBreaker,
+      tripped: effectiveTripped,
+      reason: effectiveReason,
+      nextExecutionMode: effectiveTripped ? "PAPER_SHADOW" : circuitBreaker.nextExecutionMode,
+      demotedToPaperShadow,
+      demotedAtMs,
+    },
+    promotionReadiness: {
+      ...promotionReadiness,
+      sessions: promotionReadiness.consecutiveRthSessions,
+      targetSessions: promotionReadiness.targetConsecutiveSessions,
+      trades: promotionReadiness.realShadowTrades,
+      targetTrades: promotionReadiness.targetRealTrades,
+      realizedE_R: promotionReadiness.realizedExpectancyR,
+      realizedWrPct: promotionReadiness.realizedWinRatePct,
+    },
+  };
+}
+
+/**
+ * Runs 5A & 6A post-market governance hooks:
+ * - Dealer-Flow Tape Graduation (`evaluateDealerFlowTapeGraduation`, 40-session gate, REGIME-ONLY)
+ * - Live Auto-Demote Circuit Breaker (`evaluateLiveCircuitBreaker`, demotes LIVE -> PAPER_SHADOW on breach)
+ * - Shadow Promotion Readiness (`evaluatePromotionReadiness`, 10 RTH sessions or >= 15 real trades)
+ */
+export async function runPostMarketGovernanceChecks(options?: {
+  sessionDate?: string;
+  sessions?: DailyTradeStore[];
+  executionMode?: ExecutionMode;
+  tapeDir?: string;
+}): Promise<PostMarketGovernanceSnapshot> {
+  const botState = getBotState();
+  const sessionDate = options?.sessionDate ?? getEtDateString();
+  let mergedSessions: DailyTradeStore[];
+  if (options?.sessions) {
+    mergedSessions = options.sessions;
+  } else {
+    const historical = await readHistoricalSessions(25).catch(() => [] as DailyTradeStore[]);
+    const todayStore = loadTradeStore(sessionDate);
+    mergedSessions = [
+      ...historical.filter((s) => s && s.date !== todayStore.date),
+      ...(todayStore ? [todayStore] : []),
+    ];
+  }
+
+  const currentMode = options?.executionMode ?? getRuntimeExecutionMode();
+  const dealerFlowTapeGraduation = evaluateDealerFlowTapeGraduation({
+    tapeDir: options?.tapeDir,
+    tickers: [...DEFAULT_WATCH_TICKERS],
+    asOfSessionDate: sessionDate,
+  });
+  const circuitBreaker = evaluateLiveCircuitBreaker({
+    executionMode: currentMode,
+    sessions: mergedSessions,
+    asOfSessionDate: sessionDate,
+  });
+  const promotionReadiness = evaluatePromotionReadiness({
+    sessions: mergedSessions,
+    allowedTickers: [...DEFAULT_WATCH_TICKERS],
+    asOfSessionDate: sessionDate,
+  });
+
+  if (circuitBreaker.tripped && (currentMode === "LIVE" || circuitBreaker.shouldDemoteToPaperShadow)) {
+    botState.runtimeExecutionModeOverride = "PAPER_SHADOW";
+    botState.circuitBreakerDemotedAtMs = Date.now();
+    botState.circuitBreakerDemotionReason =
+      circuitBreaker.reason || "LIVE_CIRCUIT_BREAKER_TRIPPED";
+    console.warn(
+      `[LiveBotDaemon] AUTO-DEMOTE LIVE -> PAPER_SHADOW: ${botState.circuitBreakerDemotionReason}`
+    );
+  } else if (circuitBreaker.tripped) {
+    botState.circuitBreakerDemotionReason =
+      circuitBreaker.reason || botState.circuitBreakerDemotionReason || "CIRCUIT_BREAKER_TRIPPED";
+  }
+
+  botState.lastDealerFlowTapeGraduation = dealerFlowTapeGraduation;
+  botState.lastCircuitBreaker = circuitBreaker;
+  botState.lastPromotionReadiness = promotionReadiness;
+  botState.lastGovernanceEvalDateEt = sessionDate;
+  botState.lastGovernanceEvalAtMs = Date.now();
+
+  const demotedToPaperShadow = botState.runtimeExecutionModeOverride === "PAPER_SHADOW";
+  const effectiveMode: ExecutionMode = demotedToPaperShadow
+    ? "PAPER_SHADOW"
+    : circuitBreaker.tripped && currentMode === "LIVE"
+      ? "PAPER_SHADOW"
+      : currentMode;
+
+  return buildGovernanceSnapshotPayload({
+    sessionDate,
+    executionMode: effectiveMode,
+    demotedToPaperShadow,
+    demotedAtMs: botState.circuitBreakerDemotedAtMs,
+    demotionReason: botState.circuitBreakerDemotionReason ?? circuitBreaker.reason ?? null,
+    dealerFlowTapeGraduation,
+    circuitBreaker,
+    promotionReadiness,
+  });
+}
+
+const GOVERNANCE_HEALTH_CACHE_TTL_MS = 30_000;
+
+/**
+ * Returns fresh 5A/6A governance telemetry for `/api/health` without blocking on post-market close.
+ */
+export async function getGovernanceHealthSnapshot(options?: {
+  forceRefresh?: boolean;
+  sessionDate?: string;
+}): Promise<PostMarketGovernanceSnapshot> {
+  const botState = getBotState();
+  const sessionDate = options?.sessionDate ?? getEtDateString();
+  const nowMs = Date.now();
+  const cacheFresh =
+    !options?.forceRefresh &&
+    botState.lastGovernanceEvalDateEt === sessionDate &&
+    typeof botState.lastGovernanceEvalAtMs === "number" &&
+    nowMs - botState.lastGovernanceEvalAtMs < GOVERNANCE_HEALTH_CACHE_TTL_MS &&
+    botState.lastDealerFlowTapeGraduation &&
+    botState.lastCircuitBreaker &&
+    botState.lastPromotionReadiness;
+
+  if (cacheFresh) {
+    const demotedToPaperShadow = botState.runtimeExecutionModeOverride === "PAPER_SHADOW";
+    return buildGovernanceSnapshotPayload({
+      sessionDate,
+      executionMode: getRuntimeExecutionMode(),
+      demotedToPaperShadow,
+      demotedAtMs: botState.circuitBreakerDemotedAtMs,
+      demotionReason:
+        botState.circuitBreakerDemotionReason ?? botState.lastCircuitBreaker!.reason ?? null,
+      dealerFlowTapeGraduation: botState.lastDealerFlowTapeGraduation!,
+      circuitBreaker: botState.lastCircuitBreaker!,
+      promotionReadiness: botState.lastPromotionReadiness!,
+    });
+  }
+
+  return runPostMarketGovernanceChecks({ sessionDate });
+}
+
 export function getLiveBotStatus() {
   const botState = getBotState();
   return {
     running: Boolean(botState.intervalId),
-    role: getExecutionRole(),
+    role: resolveDaemonExecutionRole(),
+    executionMode: resolveLiveExecutionMode(),
+    demotedToPaperShadow: botState.runtimeExecutionModeOverride === "PAPER_SHADOW",
+    circuitBreakerDemotionReason: botState.circuitBreakerDemotionReason ?? null,
     isPolling: botState.isPolling,
     isEvaluatingLiveBar: botState.isEvaluatingLiveBar,
     executionHalted: Boolean(botState.isExecutionHalted),

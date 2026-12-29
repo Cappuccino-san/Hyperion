@@ -11,13 +11,16 @@
  *    exit at bar close (`FLUX_FLIP_MFE_HARVEST`).
  */
 
-export const PROFIT_LOCK_ARM_PCT = 28;
-export const PROFIT_LOCK_FLOOR_PCT = 12;
+import type { ExitEvalMode } from "@/lib/execution/types";
+
+export const PROFIT_LOCK_ARM_PCT = 40;
+export const PROFIT_LOCK_FLOOR_PCT = 10;
 export const FIXED_TP_HARVEST_PCT = 50;
 
 export type ProfitRatchetTier =
   | "NONE"
   | "PROFIT_LOCK_28"
+  | "PROFIT_LOCK_40"
   | "BREAKEVEN_30"
   | "PROFIT_LOCK_60"
   | "PROFIT_TRAIL_100"
@@ -49,9 +52,16 @@ export interface ProfitRatchetInput {
   heldMinutes?: number;
   /** True when confirmed 5m close remains on favorable side of Flow VWAP */
   onFavorableSideOfVwap?: boolean;
-  /** True to evaluate ratchet floor strictly on confirmed 5m bar close (default false = intrabar Bid) */
+  /** True to evaluate ratchet floor strictly on confirmed 5m bar close (legacy override) */
   evaluateOnCloseOnly?: boolean;
-  /** Fixed intrabar TP harvest threshold % (default +50%; pass null to disable fixed TP harvest) */
+  /**
+   * Exit evaluation mode (default `"hybrid_intrabar"`):
+   * - `"hybrid_intrabar"`: initial `+40% -> +10%` lock evaluated on 5m close only;
+   *   high-MFE runner tiers (`>= +60%`, `>= +100%`) evaluated intrabar at Bid.
+   * - `"pure_close_only"`: all ratchet tiers evaluated on 5m close only (A/B backtest comparison).
+   */
+  exitEvalMode?: ExitEvalMode;
+  /** Fixed intrabar TP harvest threshold % (default +50% in non-trend; disabled automatically in aligned TREND; pass null to disable) */
   fixedTpHarvestPct?: number | null;
   /** Peak favorable spot MFE % recorded strictly prior to bar t (< t) */
   prevPeakSpotMfePct?: number;
@@ -102,7 +112,7 @@ export function resolveRatchetFloorForPeak(params: {
     return { tier: "PROFIT_LOCK_60", floorPct: 25 };
   }
   if (peak >= PROFIT_LOCK_ARM_PCT) {
-    return { tier: "PROFIT_LOCK_28", floorPct: PROFIT_LOCK_FLOOR_PCT };
+    return { tier: "PROFIT_LOCK_40", floorPct: PROFIT_LOCK_FLOOR_PCT };
   }
   return { tier: "NONE", floorPct: null };
 }
@@ -125,6 +135,7 @@ export function evaluateOptionProfitRatchet(
     heldMinutes,
     onFavorableSideOfVwap,
     evaluateOnCloseOnly = false,
+    exitEvalMode = "hybrid_intrabar",
     fixedTpHarvestPct = FIXED_TP_HARVEST_PCT,
     prevPeakSpotMfePct,
     peakSpotMfePct,
@@ -140,11 +151,22 @@ export function evaluateOptionProfitRatchet(
     peakSpotMfePct: prevPeakSpotMfePct ?? peakSpotMfePct,
   });
 
-  // Step 2: Pessimistic intrabar check — test adverse extreme against standing floor FIRST
-  const evalPnlPct = evaluateOnCloseOnly ? closeOptionPnlPct : adverseOptionPnlPct;
+  // Step 2: Hybrid intrabar vs close-only evaluation:
+  // - pure_close_only or explicit evaluateOnCloseOnly: all ratchet tiers evaluated on 5m close
+  // - hybrid_intrabar (default): initial +40% -> +10% lock evaluated on 5m close only;
+  //   high-MFE runner tiers (>= +60%, >= +100%) evaluated intrabar at Bid to protect profits.
+  const isInitialTier =
+    standing.tier === "PROFIT_LOCK_40" ||
+    standing.tier === "PROFIT_LOCK_28" ||
+    standing.tier === "BREAKEVEN_30";
+  const evalStandingOnCloseOnly =
+    evaluateOnCloseOnly ||
+    exitEvalMode === "pure_close_only" ||
+    (exitEvalMode === "hybrid_intrabar" && isInitialTier);
+  const evalPnlPct = evalStandingOnCloseOnly ? closeOptionPnlPct : adverseOptionPnlPct;
 
   if (standing.floorPct !== null && evalPnlPct <= standing.floorPct) {
-    const fillPnlPct = evaluateOnCloseOnly
+    const fillPnlPct = evalStandingOnCloseOnly
       ? Number(closeOptionPnlPct.toFixed(2))
       : typeof openOptionPnlPct === "number" && Number.isFinite(openOptionPnlPct)
         ? Number(Math.min(standing.floorPct, openOptionPnlPct).toFixed(2))
@@ -184,21 +206,26 @@ export function evaluateOptionProfitRatchet(
     peakSpotMfePct,
   });
 
-  // Step 3B: Fixed intrabar TP50 harvest at Bid (ONLY after surviving standing stop/lock checks!)
-  const favEvalPct = evaluateOnCloseOnly ? closeOptionPnlPct : favorableOptionPnlPct;
+  // Step 3B: Fixed intrabar TP50 harvest at Bid — DISABLED in aligned TREND regimes
+  // so PROFIT_LOCK_60, RUNNER_TRAIL_100, and FLUX_FLIP_MFE_HARVEST can actually execute!
+  const effectiveFixedTpPct = isAlignedTrendRegime ? null : fixedTpHarvestPct;
+  const favEvalPct =
+    evaluateOnCloseOnly || exitEvalMode === "pure_close_only"
+      ? closeOptionPnlPct
+      : favorableOptionPnlPct;
   if (
-    typeof fixedTpHarvestPct === "number" &&
-    Number.isFinite(fixedTpHarvestPct) &&
-    fixedTpHarvestPct > 0 &&
-    favEvalPct >= fixedTpHarvestPct
+    typeof effectiveFixedTpPct === "number" &&
+    Number.isFinite(effectiveFixedTpPct) &&
+    effectiveFixedTpPct > 0 &&
+    favEvalPct >= effectiveFixedTpPct
   ) {
     const fillPnlPct =
       typeof openOptionPnlPct === "number" && Number.isFinite(openOptionPnlPct)
-        ? Number(Math.min(favEvalPct, Math.max(fixedTpHarvestPct, openOptionPnlPct)).toFixed(2))
-        : Number(fixedTpHarvestPct.toFixed(2));
+        ? Number(Math.min(favEvalPct, Math.max(effectiveFixedTpPct, openOptionPnlPct)).toFixed(2))
+        : Number(effectiveFixedTpPct.toFixed(2));
     return {
       triggered: true,
-      reason: `INTRABAR FIXED TP1 HARVEST (+${fixedTpHarvestPct}%)`,
+      reason: `INTRABAR FIXED TP1 HARVEST (+${effectiveFixedTpPct}%)`,
       fillPnlPct,
       armedTier: standing.tier,
       armedFloorPct: standing.floorPct,

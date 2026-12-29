@@ -92,7 +92,9 @@ export function generateDailyPerformanceReport(date?: string): DailyPerformanceR
   }
 
   const closedPositions: OptionTradePosition[] =
-    store.date === targetDate && Array.isArray(store.closedPositions) ? store.closedPositions : [];
+    store.date === targetDate && Array.isArray(store.closedPositions)
+      ? store.closedPositions.filter((p) => p && !p.originBackfill)
+      : [];
 
   const tradeItems: TradePerformanceItem[] = closedPositions.map((p) => {
     const pnl = computeTradeRealizedPnl(p);
@@ -295,12 +297,15 @@ export async function sendDailyPerformanceDiscordRecap(
       });
     }
 
+    const isPaperShadow =
+      (process.env.HYPERION_EXECUTION_MODE || "PAPER_SHADOW").trim().toUpperCase() !== "LIVE";
+    const modePrefix = isPaperShadow ? "[PAPER SHADOW] " : "";
     const payload = {
       username: "Hyperion Terminal",
       embeds: [
         {
-          author: { name: "Hyperion Options Engine · End-of-Day Performance Audit" },
-          title: `${emoji} DAILY TRADING PERFORMANCE RECAP · ${report.date}`,
+          author: { name: `${modePrefix}Hyperion Options Engine · End-of-Day Performance Audit` },
+          title: `${emoji} ${modePrefix}DAILY TRADING PERFORMANCE RECAP · ${report.date}`,
           description: `**Session Results:**\n• **Net Realized PnL:** \`${pnlSign}$${report.totalRealizedDollarPnl.toFixed(2)} (${pnlSign}${report.returnOnCapitalPct}%)\`\n• **Win Rate:** \`${report.winRatePct}%\` (${report.wins}W - ${report.losses}L - ${report.breakevens}BE)\n• **Total Trades:** \`${report.totalTrades}\`\n• **Total Capital Outlay:** \`$${report.totalCapitalAllocated.toFixed(0)}\``,
           color: embedColor,
           fields: [
@@ -448,7 +453,7 @@ export async function checkAndSendMarketCloseRecap(
             putWall: lastTick?.putWall || lastTick?.pw,
             zeroGamma: lastTick?.zeroGamma || lastTick?.zg,
             zeroDteKing: lastTick?.king,
-            executedTrades: store.closedPositions,
+            executedTrades: (store.closedPositions ?? []).filter((p) => p && !p.originBackfill),
           });
         }
       }

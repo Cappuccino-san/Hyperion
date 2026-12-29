@@ -1,12 +1,17 @@
 import type { FlowGammaVwapSnapshot } from "@/lib/flowGammaVwap";
-import type { DailyTradeStore } from "@/lib/execution/types";
+import type { ContractType, DailyTradeStore } from "@/lib/execution/types";
 
 export const MAX_BTO_ENTRY_LAG_MINS = 15;
 
 /**
- * Causally updates per-ticker timestamps of the latest Flow VWAP polarity cross
- * or local 5m reversal turn on `DailyTradeStore`, enabling zero-lookahead
- * `entryLag <= 15m` enforcement across live ticks and historical replay.
+ * Causally updates per-ticker timestamps of the latest strict Flow VWAP polarity cross
+ * (`vwapCrossBullTs` / `vwapCrossBearTs`) separately from noisy green/red 5m bar turns
+ * (`bullTs` / `bearTs`) on `DailyTradeStore`, enabling zero-lookahead `entryLag <= 15m`
+ * enforcement across live ticks and historical replay.
+ *
+ * Initializes `vwapCrossBullTs` / `vwapCrossBearTs` on the opening bar (`09:30/09:35`)
+ * or after any session/data gap > 15m so opening-drive breakouts (`09:35-09:45 ET`)
+ * have `lag <= 15m` and are NOT blocked.
  */
 export function updateFlowTriggerTracker(
   store: DailyTradeStore,
@@ -52,6 +57,8 @@ export function updateFlowTriggerTracker(
       prev2Close: latest5mCandle.close,
       bullTs: barTs,
       bearTs: barTs,
+      vwapCrossBullTs: barTs,
+      vwapCrossBearTs: barTs,
     };
     store.lastFlowTriggerTsByTicker = map;
     return;
@@ -71,13 +78,20 @@ export function updateFlowTriggerTracker(
 
   let bullTs = prev.bullTs ?? barTs;
   let bearTs = prev.bearTs ?? barTs;
+  let vwapCrossBullTs = prev.vwapCrossBullTs ?? prev.bullTs ?? barTs;
+  let vwapCrossBearTs = prev.vwapCrossBearTs ?? prev.bearTs ?? barTs;
 
+  // Strict Flow VWAP polarity cross (3A): ONLY updated on actual close-across-VWAP flip
   if (prevClose <= prevVwap && latest5mCandle.close > curVwap) {
     bullTs = barTs;
+    vwapCrossBullTs = barTs;
   }
   if (prevClose >= prevVwap && latest5mCandle.close < curVwap) {
     bearTs = barTs;
+    vwapCrossBearTs = barTs;
   }
+
+  // Legacy noisy 5m bar turns tracked separately on bullTs/bearTs (never reset vwapCross*Ts)
   if (
     latest5mCandle.close > latest5mCandle.open &&
     (latest5mCandle.low <= prevLow || prevClose < prevOpen) &&
@@ -108,6 +122,28 @@ export function updateFlowTriggerTracker(
     prev2Close: prevClose,
     bullTs,
     bearTs,
+    vwapCrossBullTs,
+    vwapCrossBearTs,
   };
   store.lastFlowTriggerTsByTicker = map;
+}
+
+/**
+ * Returns elapsed minutes since the most recent strict Flow VWAP polarity cross
+ * for the requested direction (falls back to legacy bullTs/bearTs only if vwapCross*Ts absent).
+ */
+export function getFlowVwapCrossLagMins(
+  store: DailyTradeStore,
+  normalizedTicker: string,
+  direction: ContractType,
+  nowTs: number
+): number {
+  const tracker = store.lastFlowTriggerTsByTicker?.[normalizedTicker];
+  if (!tracker) return 0;
+  const crossTs =
+    direction === "CALL"
+      ? tracker.vwapCrossBullTs ?? tracker.bullTs
+      : tracker.vwapCrossBearTs ?? tracker.bearTs;
+  if (typeof crossTs !== "number" || crossTs <= 0) return 0;
+  return Math.max(0, Math.round((nowTs - crossTs) / 60));
 }

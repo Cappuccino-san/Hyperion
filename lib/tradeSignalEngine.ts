@@ -10,18 +10,25 @@ import {
   LEG2_MIN_EXPECTANCY_R,
   scoreSetupExpectancy,
 } from "@/lib/alphaScorer";
-import { getSessionBoundsEt, getTodayEt } from "@/lib/gaiaSessionGuards";
+import { getSessionBoundsEt, getTodayEt, type SessionBoundsEt } from "@/lib/gaiaSessionGuards";
+import { resolveExecutionMode } from "@/lib/brokerExecution";
 import { fetchYahooChartJson } from "@/lib/yahooFinanceClient";
 import { readAlphaPriorsSync, readIntradayStoreSync } from "@/lib/persistenceStore";
 import {
   type ContractType,
   type DailyTradeStore,
+  type DiscordDeliveryStatus,
+  type ExecutionMode,
   type OptionTradePosition,
   type TradeEvaluationParams,
   type TradeEvaluationResult,
   type TradeLifecycleAlert,
   isSupportedTradeTicker,
 } from "@/lib/execution/types";
+import {
+  MORNING_ENTRY_CUTOFF_EXCLUSIVE_MINS,
+  evaluatePortfolioGovernor,
+} from "@/lib/execution/portfolioGovernor";
 import {
   MIN_REALISTIC_OPTION_IV,
   clampToCandleRange,
@@ -105,6 +112,553 @@ export {
   syncGaiaTickerSignalsToDiscord,
 } from "@/lib/execution/discordGateway";
 export * from "./tradePerformanceEngine";
+
+/**
+ * Pure 4B Cross-Ticker NetEV(K,T) Candidate Ranking Helper.
+ * Filters eligible candidates with finite NetEV and sorts strictly descending by highest NetEV(K,T),
+ * eliminating static SPY-first polling monopoly across SPY, QQQ, and IWM.
+ */
+export interface CrossTickerNetEvCandidate {
+  ticker: string;
+  eligible: boolean;
+  netEv: number;
+  setupName?: string;
+  contractLabel?: string;
+  contractType?: ContractType;
+  strike?: number;
+  expiration?: string;
+  optionAsk?: number;
+  totalOutlay?: number;
+  rrRatio?: number;
+  dataConvictionScore?: number;
+  calibratedExpectancyR?: number;
+}
+
+export interface BtoCandidatePreviewResult extends CrossTickerNetEvCandidate {
+  rejectionReason?: string;
+}
+
+export function rankCrossTickerCandidatesByNetEv<
+  T extends {
+    ticker: string;
+    eligible?: boolean;
+    netEv?: number | null;
+    taylorNetEv?: number | null;
+    dataConvictionScore?: number;
+  }
+>(candidates: readonly T[]): T[] {
+  const resolveEv = (c: T): number => {
+    if (typeof c.netEv === "number" && Number.isFinite(c.netEv)) return c.netEv;
+    if (typeof c.taylorNetEv === "number" && Number.isFinite(c.taylorNetEv)) return c.taylorNetEv;
+    return Number.NaN;
+  };
+  return candidates
+    .filter((c): c is T => Boolean(c) && c.eligible !== false && Number.isFinite(resolveEv(c)))
+    .sort((a, b) => {
+      const evDiff = resolveEv(b) - resolveEv(a);
+      if (Math.abs(evDiff) > 1e-9) return evDiff;
+      const aConv = typeof a.dataConvictionScore === "number" ? a.dataConvictionScore : 0;
+      const bConv = typeof b.dataConvictionScore === "number" ? b.dataConvictionScore : 0;
+      if (bConv !== aConv) return bConv - aConv;
+      return a.ticker.localeCompare(b.ticker);
+    });
+}
+
+function isWithinMorningEntryWindow(
+  etTotalMinutes: number,
+  sessionBounds: SessionBoundsEt
+): boolean {
+  const cutoffExclusive = Math.min(MORNING_ENTRY_CUTOFF_EXCLUSIVE_MINS, sessionBounds.entryCutoffMins);
+  return (
+    etTotalMinutes >= sessionBounds.entryStartMins &&
+    etTotalMinutes < cutoffExclusive
+  );
+}
+
+function cloneStoreForPreview(rawStore: DailyTradeStore): DailyTradeStore {
+  return {
+    ...rawStore,
+    activePositions: { ...(rawStore.activePositions || {}) },
+    closedPositions: [...(rawStore.closedPositions || [])],
+    alerts: [...(rawStore.alerts || [])],
+    prevSpotPrices: { ...(rawStore.prevSpotPrices || {}) },
+    bouncedPutWalls: { ...(rawStore.bouncedPutWalls || {}) },
+    bookCenterHistoryByTicker: rawStore.bookCenterHistoryByTicker
+      ? Object.fromEntries(
+          Object.entries(rawStore.bookCenterHistoryByTicker).map(([k, v]) => [k, [...v]])
+        )
+      : undefined,
+    bookCenterLastTsByTicker: rawStore.bookCenterLastTsByTicker
+      ? { ...rawStore.bookCenterLastTsByTicker }
+      : undefined,
+    lastFlowTriggerTsByTicker: rawStore.lastFlowTriggerTsByTicker
+      ? Object.fromEntries(
+          Object.entries(rawStore.lastFlowTriggerTsByTicker).map(([k, v]) => [k, { ...v }])
+        )
+      : undefined,
+  };
+}
+
+function populateMissingWallsFromChainForParams(
+  normalizedTicker: string,
+  spotPrice: number,
+  prevSpotPrice: number,
+  params: TradeEvaluationParams
+): void {
+  if (params.hasLiveStructuralWalls === false) return;
+  if (
+    spotPrice > 0 &&
+    params.contracts &&
+    params.contracts.length > 0 &&
+    (!params.callWall || !params.putWall || !params.zeroGamma)
+  ) {
+    try {
+      const analytics = computeOptionsAnalytics({
+        ticker: normalizedTicker as any,
+        dataSource: "CBOE_MARKET_DATA",
+        spotPrice,
+        previousClose: prevSpotPrice > 0 ? prevSpotPrice : spotPrice,
+        contracts: params.contracts,
+      });
+      const derived = deriveTacticalStructuralLevels(analytics);
+      if (params.hasLiveStructuralWalls === undefined) {
+        params.hasLiveStructuralWalls = Boolean(derived.hasLiveStructuralWalls);
+      }
+      if (!params.callWall && derived.callWall > 0) params.callWall = derived.callWall;
+      if (!params.putWall && derived.putWall > 0) params.putWall = derived.putWall;
+      if (!params.zeroGamma && derived.zeroGamma > 0) params.zeroGamma = derived.zeroGamma;
+      if (!params.filteredKing && derived.tacticalKing > 0) params.filteredKing = derived.tacticalKing;
+      if (!params.allExpKing && analytics.kingNode?.allExpKing) {
+        params.allExpKing = analytics.kingNode.allExpKing;
+      }
+      if (!params.dailyExpectedMove && derived.dailyExpectedMove) {
+        params.dailyExpectedMove = derived.dailyExpectedMove;
+      }
+      if (typeof params.netGex !== "number" && Number.isFinite(derived.netGexMillions)) {
+        params.netGex = derived.netGexMillions;
+      }
+    } catch {
+      // Fallback to direct strike OI+vol scan below
+    }
+    if (!params.callWall || !params.putWall) {
+      const refSpot = normalizedTicker === "SPXW" || normalizedTicker === "SPX" ? spotPrice / 10 : spotPrice;
+      const scaleMult = normalizedTicker === "SPXW" || normalizedTicker === "SPX" ? 10 : 1;
+      const nearCalls = params.contracts.filter(
+        (c) => c.optionType === "C" && c.strike >= refSpot && c.strike <= refSpot * 1.02
+      );
+      const nearPuts = params.contracts.filter(
+        (c) => c.optionType === "P" && c.strike <= refSpot && c.strike >= refSpot * 0.98
+      );
+      if (!params.callWall && nearCalls.length > 0) {
+        const bestCall = nearCalls.reduce(
+          (best, c) => (c.openInterest + c.volume > best.openInterest + best.volume ? c : best),
+          nearCalls[0]
+        );
+        params.callWall = Number((bestCall.strike * scaleMult).toFixed(2));
+      }
+      if (!params.putWall && nearPuts.length > 0) {
+        const bestPut = nearPuts.reduce(
+          (best, c) => (c.openInterest + c.volume > best.openInterest + best.volume ? c : best),
+          nearPuts[0]
+        );
+        params.putWall = Number((bestPut.strike * scaleMult).toFixed(2));
+      }
+    }
+  }
+}
+
+/**
+ * Updates per-ticker idle telemetry (`prevSpotPrices` and causal Flow VWAP trigger tracker)
+ * without opening a position or emitting alerts. Used by 4B multi-ticker scans for non-winning tickers.
+ */
+export function recordIdleFlowTelemetry(params: {
+  ticker: string;
+  spotPrice: number;
+  latest5mCandle?: TradeEvaluationParams["latest5mCandle"];
+  nowDate?: Date;
+}): void {
+  const sym = params.ticker.trim().toUpperCase().replace(/^\$/, "");
+  const normalizedTicker = sym === "SPX" ? "SPXW" : sym;
+  if (!isSafeRecordKey(normalizedTicker) || !isSupportedTradeTicker(normalizedTicker)) return;
+  const now = params.nowDate ?? new Date();
+  const nowTs = Math.floor(now.getTime() / 1000);
+  const sessionDate = formatEtIsoDate(now);
+  const store = loadTradeStore(sessionDate);
+  let changed = false;
+  if (Number.isFinite(params.spotPrice) && params.spotPrice > 0) {
+    const rounded = Number(params.spotPrice.toFixed(2));
+    if (store.prevSpotPrices[normalizedTicker] !== rounded) {
+      store.prevSpotPrices[normalizedTicker] = rounded;
+      changed = true;
+    }
+  }
+  const prevTrackerTs = store.lastFlowTriggerTsByTicker?.[normalizedTicker]?.lastBarTs;
+  updateFlowTriggerTracker(store, normalizedTicker, params.latest5mCandle, nowTs);
+  if (store.lastFlowTriggerTsByTicker?.[normalizedTicker]?.lastBarTs !== prevTrackerTs) {
+    changed = true;
+  }
+  if (changed) {
+    saveTradeStore(store);
+  }
+}
+
+/**
+ * Non-mutating 4B BTO Candidate Preview Evaluator.
+ * Runs the exact same Step B setup, Empirical Bayes alpha gate, and `selectSmallAccountContract`
+ * pipeline as `evaluateTradeSignals` WITHOUT persisting any position/store state or dispatching Discord.
+ */
+export async function evaluateBtoCandidatePreview(
+  inputParams: TradeEvaluationParams
+): Promise<BtoCandidatePreviewResult> {
+  const params: TradeEvaluationParams = { ...inputParams };
+  const sym = params.ticker.trim().toUpperCase().replace(/^\$/, "");
+  const normalizedTicker = sym === "SPX" ? "SPXW" : sym;
+
+  if (
+    !isSafeRecordKey(normalizedTicker) ||
+    !isSafeRecordKey(sym) ||
+    (!isSupportedTradeTicker(normalizedTicker) && !isSupportedTradeTicker(sym))
+  ) {
+    return {
+      eligible: false,
+      ticker: sym,
+      netEv: Number.NEGATIVE_INFINITY,
+      rejectionReason: "UNSUPPORTED_TICKER",
+    };
+  }
+
+  const isSpxw = normalizedTicker === "SPXW" || normalizedTicker === "SPX";
+  const positionKey = isSpxw ? "SPY" : normalizedTicker;
+  const now = params.nowEt ?? new Date();
+  const sessionDate = formatEtIsoDate(now);
+  const store = cloneStoreForPreview(loadTradeStore(sessionDate));
+
+  if (params.signal?.aborted) {
+    return {
+      eligible: false,
+      ticker: positionKey,
+      netEv: Number.NEGATIVE_INFINITY,
+      rejectionReason: "ABORTED",
+    };
+  }
+
+  const sessionBounds = getSessionBoundsEt(sessionDate);
+  const etTime = getNowEtTime(now);
+  const nowTs = Math.floor(now.getTime() / 1000);
+  const isEodCutoff = etTime.totalMinutes >= sessionBounds.eodFlatMins;
+
+  if (!isWithinMorningEntryWindow(etTime.totalMinutes, sessionBounds) || isEodCutoff) {
+    return {
+      eligible: false,
+      ticker: positionKey,
+      netEv: Number.NEGATIVE_INFINITY,
+      rejectionReason: "OUTSIDE_ENTRY_WINDOW",
+    };
+  }
+
+  let spotPrice = Number(params.spotPrice.toFixed(2));
+  if (spotPrice <= 0) {
+    const cached = getCachedSpotPrice(normalizedTicker);
+    if (cached && cached > 0) spotPrice = Number(cached.toFixed(2));
+    else if (store.prevSpotPrices[normalizedTicker] && store.prevSpotPrices[normalizedTicker] > 0) {
+      spotPrice = store.prevSpotPrices[normalizedTicker];
+    }
+  }
+  const prevSpotPrice = params.prevSpotPrice ?? store.prevSpotPrices[normalizedTicker] ?? spotPrice;
+  store.prevSpotPrices[normalizedTicker] = spotPrice;
+
+  let latest5mCandle = params.latest5mCandle ?? null;
+  let divergence5m = params.divergence5m ?? null;
+  let divergence30m = params.divergence30m ?? null;
+
+  if ((!params.contracts || params.contracts.length === 0) && !(params.isHistoricalBackfill && params.nowEt)) {
+    params.contracts = await fetchLiveCboeOptions(normalizedTicker, params.signal);
+    if (params.signal?.aborted) {
+      return {
+        eligible: false,
+        ticker: positionKey,
+        netEv: Number.NEGATIVE_INFINITY,
+        rejectionReason: "ABORTED",
+      };
+    }
+  }
+  if (spotPrice <= 0) {
+    const cached = getCachedSpotPrice(normalizedTicker);
+    if (cached && cached > 0) spotPrice = Number(cached.toFixed(2));
+  }
+
+  populateMissingWallsFromChainForParams(normalizedTicker, spotPrice, prevSpotPrice, params);
+
+  if (!params.nowEt && (!latest5mCandle || !divergence5m || !divergence30m)) {
+    const structuralNodes: StructuralFlowNodes | undefined =
+      (params.putWall && params.putWall > 0) ||
+      (params.callWall && params.callWall > 0) ||
+      (params.zeroGamma && params.zeroGamma > 0)
+        ? {
+            floorNode: params.putWall && params.putWall > 0 ? params.putWall : undefined,
+            ceilingNode: params.callWall && params.callWall > 0 ? params.callWall : undefined,
+            zeroGamma: params.zeroGamma && params.zeroGamma > 0 ? params.zeroGamma : undefined,
+            netGex: typeof params.netGex === "number" ? params.netGex : undefined,
+          }
+        : undefined;
+    const fetched = await fetchLive5mCandleAndDivergence(normalizedTicker, params.signal, {
+      contracts: params.contracts ?? undefined,
+      structuralNodes,
+    });
+    if (params.signal?.aborted) {
+      return {
+        eligible: false,
+        ticker: positionKey,
+        netEv: Number.NEGATIVE_INFINITY,
+        rejectionReason: "ABORTED",
+      };
+    }
+    if (!latest5mCandle) latest5mCandle = fetched.candle;
+    if (!divergence5m || divergence5m === "NO") divergence5m = fetched.divergence5m;
+    if (!divergence30m || divergence30m === "NO") divergence30m = fetched.divergence30m;
+  }
+
+  if (spotPrice <= 0 && latest5mCandle && latest5mCandle.close > 0) {
+    spotPrice = latest5mCandle.close;
+    populateMissingWallsFromChainForParams(normalizedTicker, spotPrice, prevSpotPrice, params);
+    store.prevSpotPrices[normalizedTicker] = spotPrice;
+  }
+
+  // Update trigger tracker strictly on the cloned previewStore (never persisted)
+  updateFlowTriggerTracker(store, normalizedTicker, latest5mCandle, nowTs);
+
+  const stepBGovernor = evaluatePortfolioGovernor({
+    store,
+    nowTs,
+    etTotalMinutes: etTime.totalMinutes,
+    sessionDate,
+    includeBackfill: Boolean(params.isHistoricalBackfill),
+  });
+  const hasActiveTrade = Boolean(
+    stepBGovernor.hasActiveSlot ||
+      getOwnActivePosition(store.activePositions, positionKey) ||
+      getOwnActivePosition(store.activePositions, normalizedTicker) ||
+      hasGlobalPortfolioSlotOrBudgetConflict(store, nowTs)
+  );
+  if (hasActiveTrade || !stepBGovernor.canOpenNewPosition) {
+    return {
+      eligible: false,
+      ticker: positionKey,
+      netEv: Number.NEGATIVE_INFINITY,
+      rejectionReason: hasActiveTrade ? "ACTIVE_POSITION_OPEN" : "PORTFOLIO_GOVERNOR_BLOCKED",
+    };
+  }
+
+  const lastClosed = stepBGovernor.lastClosed;
+  const isShakeoutRecoveryWindow = stepBGovernor.isShakeoutRecoveryWindow;
+  const isWinningTrendContinuationWindow = stepBGovernor.isContinuationWindow;
+  const isPhase2ReclaimWindow =
+    stepBGovernor.isContinuationWindow || stepBGovernor.isShakeoutRecoveryWindow;
+
+  const setupEval = evaluateBtoCandidateSetup({
+    normalizedTicker,
+    spotPrice,
+    prevSpotPrice,
+    params,
+    store,
+    latest5mCandle,
+    divergence5m,
+    divergence30m,
+    etTotalMinutes: etTime.totalMinutes,
+    nowTs,
+    sessionDate,
+    isPhase2ReclaimWindow,
+    isShakeoutRecoveryWindow,
+    lastClosed,
+    sameTickerClosedCount: stepBGovernor.closedRealCount,
+  });
+
+  const rawCandidateBto = setupEval.candidateBto;
+  if (!rawCandidateBto) {
+    return {
+      eligible: false,
+      ticker: positionKey,
+      netEv: Number.NEGATIVE_INFINITY,
+      rejectionReason: "NO_BTO_SETUP",
+    };
+  }
+
+  const directionGovernor = evaluatePortfolioGovernor({
+    store,
+    nowTs,
+    etTotalMinutes: etTime.totalMinutes,
+    sessionDate,
+    candidateDirection: rawCandidateBto.contractType,
+    includeBackfill: Boolean(params.isHistoricalBackfill),
+  });
+  if (!directionGovernor.canOpenNewPosition) {
+    return {
+      eligible: false,
+      ticker: positionKey,
+      netEv: Number.NEGATIVE_INFINITY,
+      setupName: rawCandidateBto.setupName,
+      rejectionReason: "DIRECTION_GOVERNOR_BLOCKED",
+    };
+  }
+
+  const entryClampedSpot = clampToCandleRange(spotPrice, latest5mCandle);
+  const isCandCall = rawCandidateBto.contractType === "CALL";
+  const hasValidBounds = isCandCall
+    ? rawCandidateBto.target1Spot > entryClampedSpot && rawCandidateBto.stopLossSpot < entryClampedSpot
+    : rawCandidateBto.target1Spot < entryClampedSpot && rawCandidateBto.stopLossSpot > entryClampedSpot;
+  const risk = Math.abs(entryClampedSpot - rawCandidateBto.stopLossSpot);
+  const reward1 = Math.abs(rawCandidateBto.target1Spot - entryClampedSpot);
+  const rrRatio = hasValidBounds && risk > 0 ? Number((reward1 / risk).toFixed(2)) : 0;
+
+  if (rrRatio < 1.5 || params.signal?.aborted) {
+    return {
+      eligible: false,
+      ticker: positionKey,
+      netEv: Number.NEGATIVE_INFINITY,
+      setupName: rawCandidateBto.setupName,
+      rejectionReason: params.signal?.aborted ? "ABORTED" : "RR_BELOW_MIN",
+    };
+  }
+
+  const flowSnap = setupEval.flowSnap;
+  const regimeClassification = classifyMarketRegime({
+    spotPrice: entryClampedSpot,
+    callWall: setupEval.tacticalCw,
+    putWall: setupEval.tacticalPw,
+    zeroGamma: setupEval.effectiveZeroGamma,
+    zeroDteKing: params.filteredKing ?? (params.kingNode as any)?.zeroDteKing,
+    bookCenter: setupEval.tacticalBookCenter,
+    flowVwap: setupEval.effectiveFlowVwap,
+    netGex: setupEval.resolvedNetGex,
+    flowSnapshot: flowSnap,
+    directionHint: rawCandidateBto.contractType,
+    candleHigh: latest5mCandle?.high,
+    candleLow: latest5mCandle?.low,
+  });
+
+  const alphaScore = scoreSetupExpectancy({
+    direction: rawCandidateBto.contractType,
+    setupName: rawCandidateBto.setupName,
+    spotPrice: entryClampedSpot,
+    stopLossSpot: rawCandidateBto.stopLossSpot,
+    target1Spot: rawCandidateBto.target1Spot,
+    target2Spot: rawCandidateBto.target2Spot,
+    callWall: setupEval.tacticalCw,
+    putWall: setupEval.tacticalPw,
+    zeroGamma: setupEval.effectiveZeroGamma,
+    zeroDteKing: params.filteredKing ?? (params.kingNode as any)?.zeroDteKing,
+    bookCenter: setupEval.tacticalBookCenter,
+    divergence5m: divergence5m ?? "NO",
+    divergence30m: divergence30m ?? "NO",
+    flowSnapshot: flowSnap,
+    regimeClassification,
+    priors: readAlphaPriorsSync(),
+    minExpectancyR:
+      isShakeoutRecoveryWindow || isWinningTrendContinuationWindow
+        ? 0.40
+        : isPhase2ReclaimWindow
+          ? LEG2_MIN_EXPECTANCY_R
+          : LEG1_MIN_EXPECTANCY_R,
+  });
+
+  if (!alphaScore.passesGate) {
+    return {
+      eligible: false,
+      ticker: positionKey,
+      netEv: Number.NEGATIVE_INFINITY,
+      setupName: rawCandidateBto.setupName,
+      rejectionReason: "ALPHA_SCORE_GATE",
+    };
+  }
+
+  const absImpulsePeclet = Math.abs(flowSnap?.impulsePeclet ?? flowSnap?.pecletNumber ?? 0);
+  const remainingSessionMins = Math.max(15, sessionBounds.rthCloseMins - etTime.totalMinutes);
+  const remainingExpectedMove =
+    params.remainingExpectedMove ??
+    (params.dailyExpectedMove && params.dailyExpectedMove.high > params.dailyExpectedMove.low
+      ? Number(
+          (
+            ((params.dailyExpectedMove.high - params.dailyExpectedMove.low) / 2) *
+            Math.sqrt(remainingSessionMins / 390)
+          ).toFixed(2)
+        )
+      : undefined);
+
+  const optimalContract = await selectSmallAccountContract({
+    ticker: normalizedTicker,
+    contractType: rawCandidateBto.contractType,
+    spotPrice: entryClampedSpot,
+    target1Spot: rawCandidateBto.target1Spot,
+    target2Spot: rawCandidateBto.target2Spot,
+    stopLossSpot: rawCandidateBto.stopLossSpot,
+    contracts: params.contracts,
+    conviction: Math.max(params.conviction ?? 70, alphaScore.dataConvictionScore),
+    nowEt: now,
+    zeroDteCallWall: params.zeroDteCallWall || setupEval.tacticalCw,
+    zeroDtePutWall: params.zeroDtePutWall || setupEval.tacticalPw,
+    preferredDte: flowSnap ? regimeClassification.preferredDte : undefined,
+    regime: params.regime ?? regimeClassification.regime,
+    absImpulsePeclet: params.absImpulsePeclet ?? absImpulsePeclet,
+    remainingExpectedMove,
+    atr5m: setupEval.entryAtr5m,
+    dataSource: params.dataSource,
+    referenceSpotPrice: params.referenceSpotPrice,
+    contractsAlreadyAnchored: params.contractsAlreadyAnchored,
+    signal: params.signal,
+  });
+
+  if (params.signal?.aborted || !optimalContract) {
+    return {
+      eligible: false,
+      ticker: positionKey,
+      netEv: Number.NEGATIVE_INFINITY,
+      setupName: rawCandidateBto.setupName,
+      rejectionReason: params.signal?.aborted ? "ABORTED" : "NO_ELIGIBLE_CONTRACT",
+    };
+  }
+
+  if (hasGlobalPortfolioSlotOrBudgetConflict(store, nowTs, optimalContract.totalOutlay)) {
+    return {
+      eligible: false,
+      ticker: positionKey,
+      netEv: Number.NEGATIVE_INFINITY,
+      setupName: rawCandidateBto.setupName,
+      contractLabel: optimalContract.contractLabel,
+      rejectionReason: "PORTFOLIO_SLOT_OR_BUDGET_CONFLICT",
+    };
+  }
+
+  const netEv =
+    typeof optimalContract.taylorNetEv === "number" && Number.isFinite(optimalContract.taylorNetEv)
+      ? optimalContract.taylorNetEv
+      : Number.NEGATIVE_INFINITY;
+  if (!Number.isFinite(netEv)) {
+    return {
+      eligible: false,
+      ticker: positionKey,
+      netEv: Number.NEGATIVE_INFINITY,
+      setupName: rawCandidateBto.setupName,
+      contractLabel: optimalContract.contractLabel,
+      rejectionReason: "NON_FINITE_NET_EV",
+    };
+  }
+
+  return {
+    eligible: true,
+    ticker: positionKey,
+    netEv,
+    setupName: rawCandidateBto.setupName,
+    contractLabel: optimalContract.contractLabel,
+    contractType: rawCandidateBto.contractType,
+    strike: optimalContract.strike,
+    expiration: optimalContract.expiration,
+    optionAsk: optimalContract.optionAsk ?? optimalContract.optionMid,
+    totalOutlay: optimalContract.totalOutlay,
+    rrRatio,
+    dataConvictionScore: alphaScore.dataConvictionScore,
+    calibratedExpectancyR: alphaScore.calibratedExpectancyR,
+  };
+}
 
 /**
  * Enforces the global 1-active-slot and <= $100 portfolio outlay invariants across BOTH
@@ -725,6 +1279,9 @@ export async function evaluateTradeSignals(
           contracts: params.contracts,
         });
         const derived = deriveTacticalStructuralLevels(analytics);
+        if (params.hasLiveStructuralWalls === undefined) {
+          params.hasLiveStructuralWalls = Boolean(derived.hasLiveStructuralWalls);
+        }
         if (!params.callWall && derived.callWall > 0) params.callWall = derived.callWall;
         if (!params.putWall && derived.putWall > 0) params.putWall = derived.putWall;
         if (!params.zeroGamma && derived.zeroGamma > 0) params.zeroGamma = derived.zeroGamma;
@@ -751,9 +1308,6 @@ export async function evaluateTradeSignals(
         if (!params.putWall && nearPuts.length > 0) {
           const bestPut = nearPuts.reduce((best, c) => ((c.openInterest + c.volume) > (best.openInterest + best.volume) ? c : best), nearPuts[0]);
           params.putWall = Number((bestPut.strike * scaleMult).toFixed(2));
-        }
-        if (!params.zeroGamma && params.callWall && params.putWall) {
-          params.zeroGamma = Number(((params.callWall + params.putWall) / 2).toFixed(2));
         }
       }
     }
@@ -834,69 +1388,16 @@ export async function evaluateTradeSignals(
     getOwnActivePosition(store.activePositions, normalizedTicker) ??
     getOwnActivePosition(store.activePositions, positionKey) ??
     null;
-  const closedForTickerEarly = store.closedPositions.filter(
-    (p) => p.ticker === positionKey || p.ticker === normalizedTicker
-  );
 
-  const phase1Closed = closedForTickerEarly.reduce<OptionTradePosition | undefined>(
-    (latest, cur) => (!latest || (cur.closedTs ?? 0) >= (latest.closedTs ?? 0) ? cur : latest),
-    undefined
-  );
-  const earlyCalls = closedForTickerEarly.filter((p) => p.contractType === "CALL").length;
-  const earlyPuts = closedForTickerEarly.filter((p) => p.contractType === "PUT").length;
-  const earlyLosses = closedForTickerEarly.filter(
-    (p) => typeof p.pnlOptionPct === "number" && p.pnlOptionPct < 0
-  ).length;
-  const earlyRealizedPnlDollars = closedForTickerEarly.reduce((acc, p) => {
-    const outlay =
-      typeof p.totalOutlay === "number" && p.totalOutlay > 0
-        ? p.totalOutlay
-        : (p.optionAsk || p.btoOptionMid || 0.7) * 100;
-    const pct = typeof p.pnlOptionPct === "number" ? p.pnlOptionPct : 0;
-    return acc + (outlay * pct) / 100;
-  }, 0);
-  const isEarlyKillSwitchHit = earlyLosses >= 2 || earlyRealizedPnlDollars <= -75;
-  const isEarlyShakeout =
-    closedForTickerEarly.length === 1 &&
-    typeof phase1Closed?.pnlOptionPct === "number" &&
-    phase1Closed.pnlOptionPct >= -5 &&
-    phase1Closed.pnlOptionPct < 25 &&
-    /RATCHET|BREAKEVEN/i.test(phase1Closed.exitReason || "");
-  const isEarlyWinCont =
-    closedForTickerEarly.length >= 1 &&
-    closedForTickerEarly.length < 4 &&
-    !(earlyCalls >= 1 && earlyPuts >= 1) &&
-    typeof phase1Closed?.pnlOptionPct === "number" &&
-    phase1Closed.pnlOptionPct >= 25 &&
-    etTime.totalMinutes >= 630 &&
-    ((phase1Closed.contractType === "CALL" && earlyCalls < 2) ||
-      (phase1Closed.contractType === "PUT" && earlyPuts < 2));
-  const canTryEarlyShakeoutOrWinCont =
-    !isEarlyKillSwitchHit &&
-    (isEarlyShakeout || isEarlyWinCont) &&
-    typeof phase1Closed?.closedTs === "number" &&
-    nowTs - phase1Closed.closedTs >= 900 &&
-    etTime.totalMinutes <=
-      (isEarlyShakeout
-        ? Math.min(840, sessionBounds.entryCutoffMins)
-        : sessionBounds.entryCutoffMins);
-  const canTryEarlyPhase2Reclaim =
-    !isEarlyKillSwitchHit &&
-    closedForTickerEarly.length >= 1 &&
-    closedForTickerEarly.length < 4 &&
-    (earlyCalls < 2 || earlyPuts < 2) &&
-    typeof phase1Closed?.closedTs === "number" &&
-    nowTs - phase1Closed.closedTs >= 1800 &&
-    etTime.totalMinutes >= 630 &&
-    etTime.totalMinutes <= sessionBounds.entryCutoffMins;
+  const earlyGovernor = evaluatePortfolioGovernor({
+    store,
+    nowTs,
+    etTotalMinutes: etTime.totalMinutes,
+    sessionDate,
+    includeBackfill: Boolean(params.isHistoricalBackfill),
+  });
 
-  if (
-    !activePos &&
-    closedForTickerEarly.length >= 1 &&
-    (closedForTickerEarly.length >= 4 ||
-      isEarlyKillSwitchHit ||
-      (!canTryEarlyPhase2Reclaim && !canTryEarlyShakeoutOrWinCont))
-  ) {
+  if (!activePos && !earlyGovernor.canOpenNewPosition) {
     return {
       ticker: normalizedTicker,
       activePosition: null,
@@ -970,6 +1471,7 @@ export async function evaluateTradeSignals(
       etTotalMinutes: etTime.totalMinutes,
       sessionDate,
       isHistoricalBackfill: params.isHistoricalBackfill,
+      exitEvalMode: params.exitEvalMode,
       store,
       emittedAlerts,
     });
@@ -978,76 +1480,31 @@ export async function evaluateTradeSignals(
     saveTradeStore(store);
   }
 
-  // STEP B: BTO entry rules
+  // STEP B: BTO entry rules (governed by shared portfolio-wide risk governor)
   const positionTickerForCheck = positionKey;
-  const sameTickerClosed = store.closedPositions.filter(
-    (p) => p.ticker === positionTickerForCheck || p.ticker === normalizedTicker
-  );
-  const lastClosed = sameTickerClosed.reduce<OptionTradePosition | undefined>(
-    (latest, cur) => (!latest || (cur.closedTs ?? 0) >= (latest.closedTs ?? 0) ? cur : latest),
-    undefined
-  );
-  const callClosedCount = sameTickerClosed.filter((p) => p.contractType === "CALL").length;
-  const putClosedCount = sameTickerClosed.filter((p) => p.contractType === "PUT").length;
-  const losingClosedCount = sameTickerClosed.filter((p) => typeof p.pnlOptionPct === "number" && p.pnlOptionPct < 0).length;
-  const realizedDailyPnlDollars = sameTickerClosed.reduce((acc, p) => {
-    const outlay = typeof p.totalOutlay === "number" && p.totalOutlay > 0 ? p.totalOutlay : (p.optionAsk || p.btoOptionMid || 0.7) * 100;
-    const pct = typeof p.pnlOptionPct === "number" ? p.pnlOptionPct : 0;
-    return acc + (outlay * pct) / 100;
-  }, 0);
-  const isDailyLossKillSwitchHit = losingClosedCount >= 2 || realizedDailyPnlDollars <= -75;
-  const isPhase2CooldownMet =
-    sameTickerClosed.length >= 1 &&
-    sameTickerClosed.length < 4 &&
-    typeof lastClosed?.closedTs === "number" &&
-    nowTs - lastClosed.closedTs >= 1800;
-  const isLeg1RatchetShakeout =
-    sameTickerClosed.length === 1 &&
-    typeof lastClosed?.pnlOptionPct === "number" &&
-    lastClosed.pnlOptionPct >= -5 &&
-    lastClosed.pnlOptionPct < 25 &&
-    /RATCHET|BREAKEVEN/i.test(lastClosed.exitReason || "");
-  const isShakeoutRecoveryWindow =
-    !isDailyLossKillSwitchHit &&
-    isLeg1RatchetShakeout &&
-    typeof lastClosed?.closedTs === "number" &&
-    nowTs - lastClosed.closedTs >= 900 &&
-    etTime.totalMinutes <= Math.min(840, sessionBounds.entryCutoffMins);
-  const isWinningTrendContinuationWindow =
-    !isDailyLossKillSwitchHit &&
-    sameTickerClosed.length >= 1 &&
-    sameTickerClosed.length < 4 &&
-    typeof lastClosed?.closedTs === "number" &&
-    typeof lastClosed?.pnlOptionPct === "number" &&
-    !(callClosedCount >= 1 && putClosedCount >= 1) &&
-    lastClosed.pnlOptionPct >= 25 &&
-    nowTs - lastClosed.closedTs >= 900 &&
-    etTime.totalMinutes >= 630 &&
-    etTime.totalMinutes <= sessionBounds.entryCutoffMins &&
-    ((lastClosed.contractType === "CALL" && callClosedCount < 2) ||
-      (lastClosed.contractType === "PUT" && putClosedCount < 2));
+  const stepBGovernor = evaluatePortfolioGovernor({
+    store,
+    nowTs,
+    etTotalMinutes: etTime.totalMinutes,
+    sessionDate,
+    includeBackfill: Boolean(params.isHistoricalBackfill),
+  });
+  const lastClosed = stepBGovernor.lastClosed;
+  const isShakeoutRecoveryWindow = stepBGovernor.isShakeoutRecoveryWindow;
+  const isWinningTrendContinuationWindow = stepBGovernor.isContinuationWindow;
   const isPhase2ReclaimWindow =
-    !isDailyLossKillSwitchHit &&
-    sameTickerClosed.length >= 1 &&
-    sameTickerClosed.length < 4 &&
-    isPhase2CooldownMet &&
-    etTime.totalMinutes >= 630 &&
-    etTime.totalMinutes <= sessionBounds.entryCutoffMins;
-  const hasCompletedTradeToday =
-    sameTickerClosed.length >= 4 ||
-    isDailyLossKillSwitchHit ||
-    (sameTickerClosed.length >= 1 && !isPhase2ReclaimWindow && !isShakeoutRecoveryWindow && !isWinningTrendContinuationWindow);
+    stepBGovernor.isContinuationWindow || stepBGovernor.isShakeoutRecoveryWindow;
+  const hasCompletedTradeToday = !stepBGovernor.canOpenNewPosition;
   const hasActiveTrade = Boolean(
     activePos ||
       hadActivePositionAtStart ||
+      stepBGovernor.hasActiveSlot ||
       getOwnActivePosition(store.activePositions, positionTickerForCheck) ||
       getOwnActivePosition(store.activePositions, normalizedTicker) ||
       hasGlobalPortfolioSlotOrBudgetConflict(store, nowTs)
   );
 
-  const isWithinRthEntryWindow =
-    etTime.totalMinutes >= sessionBounds.entryStartMins &&
-    etTime.totalMinutes <= sessionBounds.entryCutoffMins;
+  const isWithinRthEntryWindow = isWithinMorningEntryWindow(etTime.totalMinutes, sessionBounds);
 
   if (!hasActiveTrade && !hasCompletedTradeToday && !isEodCutoff && isWithinRthEntryWindow) {
     const setupEval = evaluateBtoCandidateSetup({
@@ -1062,13 +1519,25 @@ export async function evaluateTradeSignals(
       etTotalMinutes: etTime.totalMinutes,
       nowTs,
       sessionDate,
-      isPhase2ReclaimWindow: isPhase2ReclaimWindow || isShakeoutRecoveryWindow,
+      isPhase2ReclaimWindow,
       isShakeoutRecoveryWindow,
       lastClosed,
-      sameTickerClosedCount: sameTickerClosed.length,
+      sameTickerClosedCount: stepBGovernor.closedRealCount,
     });
 
-    const candidateBto = setupEval.candidateBto;
+    const rawCandidateBto = setupEval.candidateBto;
+    const directionGovernor = rawCandidateBto
+      ? evaluatePortfolioGovernor({
+          store,
+          nowTs,
+          etTotalMinutes: etTime.totalMinutes,
+          sessionDate,
+          candidateDirection: rawCandidateBto.contractType,
+          includeBackfill: Boolean(params.isHistoricalBackfill),
+        })
+      : null;
+    const candidateBto =
+      rawCandidateBto && directionGovernor?.canOpenNewPosition ? rawCandidateBto : null;
     if (candidateBto) {
       const entryClampedSpot = clampToCandleRange(spotPrice, latest5mCandle);
       const isCandCall = candidateBto.contractType === "CALL";
@@ -1222,10 +1691,7 @@ export async function evaluateTradeSignals(
           const postAwaitDate = new Date();
           const postAwaitBounds = getSessionBoundsEt(formatEtIsoDate(postAwaitDate));
           const postAwaitEt = getNowEtTime(postAwaitDate);
-          if (
-            postAwaitEt.totalMinutes < postAwaitBounds.entryStartMins ||
-            postAwaitEt.totalMinutes > postAwaitBounds.entryCutoffMins
-          ) {
+          if (!isWithinMorningEntryWindow(postAwaitEt.totalMinutes, postAwaitBounds)) {
             const freshAbortStore = loadSessionStore();
             return {
               ticker: normalizedTicker,
@@ -1259,6 +1725,27 @@ export async function evaluateTradeSignals(
               ? Number((latest5mCandle.prevHigh / 10).toFixed(2))
               : latest5mCandle.prevHigh
             : undefined;
+
+        const resolvedExecutionMode: ExecutionMode =
+          params.executionMode ?? resolveExecutionMode();
+        const scaledFlowVwap =
+          typeof flowSnap?.flowVwap === "number"
+            ? isSpxw
+              ? Number((flowSnap.flowVwap / 10).toFixed(2))
+              : flowSnap.flowVwap
+            : undefined;
+        const scaledCallWall = isSpxw
+          ? Number((setupEval.tacticalCw / 10).toFixed(2))
+          : setupEval.tacticalCw;
+        const scaledPutWall = isSpxw
+          ? Number((setupEval.tacticalPw / 10).toFixed(2))
+          : setupEval.tacticalPw;
+        const scaledZeroGamma = isSpxw
+          ? Number((setupEval.effectiveZeroGamma / 10).toFixed(2))
+          : setupEval.effectiveZeroGamma;
+        const initialDiscordStatus: DiscordDeliveryStatus | undefined = params.isHistoricalBackfill
+          ? undefined
+          : "PENDING";
 
         const positionId = `${positionTicker}-${candidateBto.contractType}-${nowTs}`;
         const newPosition: OptionTradePosition = {
@@ -1309,42 +1796,54 @@ export async function evaluateTradeSignals(
           altContractNote: optimalContract.altContractNote,
           entryIv: optimalContract.entryIv,
           entryTYears: optimalContract.entryTYears,
+          taylorNetEv:
+            typeof optimalContract.taylorNetEv === "number" &&
+            Number.isFinite(optimalContract.taylorNetEv)
+              ? optimalContract.taylorNetEv
+              : undefined,
+          modeledEntryAsk:
+            typeof optimalContract.optionAsk === "number" && optimalContract.optionAsk > 0
+              ? optimalContract.optionAsk
+              : optimalContract.optionMid,
           calibratedWinRate: alphaScore.calibratedWinRate,
           calibratedExpectancyR: alphaScore.calibratedExpectancyR,
           dataConvictionScore: alphaScore.dataConvictionScore,
-          flowVwap:
-            typeof flowSnap?.flowVwap === "number"
-              ? isSpxw
-                ? Number((flowSnap.flowVwap / 10).toFixed(2))
-                : flowSnap.flowVwap
-              : undefined,
+          flowVwap: scaledFlowVwap,
           ceilingShareChi: flowSnap?.ceilingShareChi,
           pecletNumber: flowSnap?.pecletNumber,
           entryRegime: regimeClassification.regime,
           divergence5m: divergence5m ?? "NO",
           divergence30m: divergence30m ?? "NO",
-          callWall: isSpxw ? Number((setupEval.tacticalCw / 10).toFixed(2)) : setupEval.tacticalCw,
-          putWall: isSpxw ? Number((setupEval.tacticalPw / 10).toFixed(2)) : setupEval.tacticalPw,
-          zeroGamma: isSpxw ? Number((setupEval.effectiveZeroGamma / 10).toFixed(2)) : setupEval.effectiveZeroGamma,
+          callWall: scaledCallWall,
+          putWall: scaledPutWall,
+          zeroGamma: scaledZeroGamma,
           originBackfill: Boolean(params.isHistoricalBackfill),
+          hasLiveStructuralWalls: setupEval.hasLiveStructuralWalls,
+          chainMode: setupEval.chainMode,
+          noLiveChain: setupEval.noLiveChain,
+          executionMode: resolvedExecutionMode,
+          discordDeliveryStatus: initialDiscordStatus,
         };
 
         const emoji = candidateBto.contractType === "CALL" ? "🟢" : "🟣";
+        const modeTag = resolvedExecutionMode === "PAPER_SHADOW" ? "[PAPER SHADOW] " : "";
+        const chainTag = setupEval.noLiveChain ? " [NO_LIVE_CHAIN]" : "";
         const fluxTag =
           flowSnap &&
+          typeof scaledFlowVwap === "number" &&
           typeof flowSnap.ceilingShareChi === "number" &&
           typeof flowSnap.pecletNumber === "number"
-            ? ` · FVWAP $${flowSnap.flowVwap.toFixed(2)} (χ=${(flowSnap.ceilingShareChi * 100).toFixed(0)}%, Pe=${flowSnap.pecletNumber >= 0 ? "+" : ""}${flowSnap.pecletNumber.toFixed(2)})`
+            ? ` · FVWAP $${scaledFlowVwap.toFixed(2)} (χ=${(flowSnap.ceilingShareChi * 100).toFixed(0)}%, Pe=${flowSnap.pecletNumber >= 0 ? "+" : ""}${flowSnap.pecletNumber.toFixed(2)})`
             : "";
         const fillAskForLog =
           typeof optimalContract.optionAsk === "number" && optimalContract.optionAsk > 0
             ? optimalContract.optionAsk
             : optimalContract.optionMid;
-        const msg = `${emoji} BUY TO OPEN (${optimalContract.contractsQty}x @ $${fillAskForLog.toFixed(
+        const msg = `${emoji} ${modeTag}BUY TO OPEN (${optimalContract.contractsQty}x @ $${fillAskForLog.toFixed(
           2
         )}) · ${optimalContract.contractLabel} @ $${positionSpot.toFixed(2)} [${
           candidateBto.setupName
-        }] · SL: $${positionStopLoss.toFixed(2)}, TP1: $${positionTarget1.toFixed(
+        }]${chainTag} · SL: $${positionStopLoss.toFixed(2)}, TP1: $${positionTarget1.toFixed(
           2
         )}, TP2: $${positionTarget2.toFixed(2)} (R:R ${rrRatio}:1 · $${optimalContract.totalOutlay} Outlay)${fluxTag}`;
 
@@ -1389,15 +1888,26 @@ export async function evaluateTradeSignals(
           calibratedWinRate: alphaScore.calibratedWinRate,
           calibratedExpectancyR: alphaScore.calibratedExpectancyR,
           dataConvictionScore: alphaScore.dataConvictionScore,
-          flowVwap: flowSnap?.flowVwap,
+          flowVwap: scaledFlowVwap,
           ceilingShareChi: flowSnap?.ceilingShareChi,
           pecletNumber: flowSnap?.pecletNumber,
           entryRegime: regimeClassification.regime,
           divergence5m: divergence5m ?? "NO",
           divergence30m: divergence30m ?? "NO",
-          callWall: setupEval.tacticalCw,
-          putWall: setupEval.tacticalPw,
-          zeroGamma: setupEval.effectiveZeroGamma,
+          callWall: scaledCallWall,
+          putWall: scaledPutWall,
+          zeroGamma: scaledZeroGamma,
+          hasLiveStructuralWalls: setupEval.hasLiveStructuralWalls,
+          chainMode: setupEval.chainMode,
+          noLiveChain: setupEval.noLiveChain,
+          executionMode: resolvedExecutionMode,
+          discordDeliveryStatus: initialDiscordStatus,
+          taylorNetEv:
+            typeof optimalContract.taylorNetEv === "number" &&
+            Number.isFinite(optimalContract.taylorNetEv)
+              ? optimalContract.taylorNetEv
+              : undefined,
+          modeledEntryAsk: fillAskForLog,
           message: msg,
         };
 
@@ -1469,34 +1979,79 @@ export async function evaluateTradeSignals(
   const realNowTs = Math.floor(Date.now() / 1000);
   if (!params.isHistoricalBackfill) {
     const preDiscordStore = loadSessionStore();
-    const unsentTodayAlerts = preDiscordStore.alerts.filter(
+    const tickerPendingAlerts = preDiscordStore.alerts.filter(
       (a) =>
         (a.ticker === normalizedTicker || a.ticker === positionKey) &&
-        !preDiscordStore.dispatchedAlertIds?.[a.id] &&
-        isAlertDispatchEligible(a, realNowTs, sessionBounds)
+        !a.isHistoricalBackfill &&
+        !preDiscordStore.dispatchedAlertIds?.[a.id]
     );
-    if (unsentTodayAlerts.length > 0) {
-      const sentIds: string[] = [];
-      for (const alert of unsentTodayAlerts) {
-        if (params.signal?.aborted) break;
-        const sent = await sendDiscordTradeAlert(
-          { ...alert, isHistoricalBackfill: false },
-          params.webhookUrl,
-          { signal: params.signal }
-        ).catch(() => false);
-        if (sent) {
-          sentIds.push(alert.id);
+    const unsentTodayAlerts = tickerPendingAlerts.filter((a) =>
+      isAlertDispatchEligible(a, realNowTs, sessionBounds)
+    );
+    const expiredUnsentIds = new Set<string>(
+      tickerPendingAlerts
+        .filter(
+          (a) =>
+            a.action === "BUY_TO_OPEN" &&
+            !isAlertDispatchEligible(a, realNowTs, sessionBounds) &&
+            a.discordDeliveryStatus !== "FAILED"
+        )
+        .map((a) => a.id)
+    );
+
+    const sentIds: string[] = [];
+    const failedIds: string[] = Array.from(expiredUnsentIds);
+    for (const alert of unsentTodayAlerts) {
+      if (params.signal?.aborted) break;
+      const sent = await sendDiscordTradeAlert(
+        { ...alert, isHistoricalBackfill: false },
+        params.webhookUrl,
+        { signal: params.signal }
+      ).catch(() => false);
+      if (sent) {
+        sentIds.push(alert.id);
+      } else if (alert.action === "BUY_TO_OPEN" && Math.abs(realNowTs - alert.ts) > 150) {
+        // Explicit FAILED status when nearing/past the 180s BTO window so UI & Discord never silently disagree
+        failedIds.push(alert.id);
+      }
+    }
+
+    if (sentIds.length > 0 || failedIds.length > 0) {
+      const afterDiscordStore = loadSessionStore();
+      afterDiscordStore.dispatchedAlertIds = afterDiscordStore.dispatchedAlertIds || {};
+      const sentSet = new Set(sentIds);
+      const failedSet = new Set(failedIds);
+
+      for (const id of sentIds) {
+        afterDiscordStore.dispatchedAlertIds[id] = true;
+      }
+      const updateStatus = (itemId: string): DiscordDeliveryStatus | undefined => {
+        if (sentSet.has(itemId) || sentSet.has(`${itemId}-bto`)) return "SENT";
+        if (failedSet.has(itemId) || failedSet.has(`${itemId}-bto`)) return "FAILED";
+        return undefined;
+      };
+
+      for (const a of afterDiscordStore.alerts) {
+        const nextStatus = updateStatus(a.id);
+        if (nextStatus) a.discordDeliveryStatus = nextStatus;
+      }
+      for (const pos of Object.values(afterDiscordStore.activePositions || {})) {
+        if (!pos) continue;
+        const nextStatus = updateStatus(pos.id);
+        if (nextStatus) {
+          pos.discordDeliveryStatus = nextStatus;
+          if (activePos && activePos.id === pos.id) {
+            activePos = { ...activePos, discordDeliveryStatus: nextStatus };
+          }
         }
       }
-      if (sentIds.length > 0) {
-        const afterDiscordStore = loadSessionStore();
-        afterDiscordStore.dispatchedAlertIds = afterDiscordStore.dispatchedAlertIds || {};
-        for (const id of sentIds) {
-          afterDiscordStore.dispatchedAlertIds[id] = true;
-        }
-        saveTradeStore(afterDiscordStore);
-        store = afterDiscordStore;
+      for (const pos of afterDiscordStore.closedPositions || []) {
+        if (!pos) continue;
+        const nextStatus = updateStatus(pos.id);
+        if (nextStatus) pos.discordDeliveryStatus = nextStatus;
       }
+      saveTradeStore(afterDiscordStore);
+      store = afterDiscordStore;
     }
   }
 

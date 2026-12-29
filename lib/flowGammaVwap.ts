@@ -30,6 +30,8 @@ export type OptionContractType = "CALL" | "PUT" | "C" | "P";
 
 export type FluxRegime = "CEILING_MAGNET" | "FLOOR_MAGNET" | "EQUILIBRIUM";
 
+export type GammaRegime = "POSITIVE_GAMMA" | "NEGATIVE_GAMMA" | "UNKNOWN";
+
 export type FlowBandSignal =
   | "UPPER_2S_REJECT"
   | "UPPER_1S_REJECT"
@@ -81,7 +83,10 @@ export interface FlowGammaVwapSnapshot {
   deltaChi6Bar?: number;      // chi[i] - chi[i-6]
   deltaImpulseChi6Bar?: number; // impulseChi[i] - impulseChi[i-6]
   deltaNetFlux6Bar?: number;  // netFluxJ[i] - netFluxJ[i-6]
-  gammaRegime?: "POSITIVE_GAMMA" | "NEGATIVE_GAMMA";
+  gammaRegime?: GammaRegime;
+  hasLiveGex?: boolean;
+  hasLiveStructuralWalls?: boolean;
+  zeroGamma?: number | null;
   fluxAlpha?: number;         // A(T) cumulative integrated ceiling flux
   fluxRegime?: FluxRegime;
   bandSignal?: FlowBandSignal;
@@ -518,16 +523,16 @@ export class FlowGammaVwapEngine {
   public getSnapshot(): FlowGammaVwapSnapshot {
     const spot = this.lastKnownSpot > 0 ? this.lastKnownSpot : 0;
     const ts = this.lastTimestamp > 0 ? this.lastTimestamp : Date.now();
+    // Percentage-of-spot variance floor (~5.4 bps of spot) so bands scale identically across SPY/QQQ/IWM/SPXW
+    const MIN_SIGMA_SPOT_PCT = 0.00054;
     const minVar =
-      this.lastKnownSpot <= 0
-        ? 0.10
-        : Math.abs(this.lastKnownSpot - 585) < 1e-9
-          ? 0.10
-          : Math.max(1e-4, Math.pow(this.lastKnownSpot / 585, 2) * 0.10);
+      spot <= 0
+        ? 0.01
+        : Math.max(1e-6, Math.pow(spot * MIN_SIGMA_SPOT_PCT, 2));
 
     // Zero flow prints default gracefully to spot without NaN or divide-by-zero errors
     if (this.sumWeight <= 0) {
-      const defaultSigma = minVar === 0.10 ? Math.sqrt(0.10) : Math.sqrt(minVar);
+      const defaultSigma = Math.sqrt(minVar);
       return {
         timestamp: ts,
         spot,
@@ -961,20 +966,39 @@ export function computeBarFlowGammaVwapSeries(
       (acc, s) => acc + s.weight * s.signedBias,
       0
     );
-    const resolvedNetGex =
-      typeof structuralNodes?.netGex === "number"
-        ? structuralNodes.netGex
-        : strikeGammaWeights.length > 0
-          ? netSignedBookGex
-          : 0;
+    const hasExplicitNetGex =
+      typeof structuralNodes?.netGex === "number" && Number.isFinite(structuralNodes.netGex);
+    const hasLiveBookGex = strikeGammaWeights.length > 0 && totalBookWeight > 0;
+    const hasLiveGex = hasExplicitNetGex || hasLiveBookGex;
+    const resolvedNetGex = hasExplicitNetGex
+      ? structuralNodes!.netGex!
+      : hasLiveBookGex
+        ? netSignedBookGex
+        : null;
     const resolvedZeroGamma =
-      structuralNodes?.zeroGamma && structuralNodes.zeroGamma > 0
+      typeof structuralNodes?.zeroGamma === "number" &&
+      Number.isFinite(structuralNodes.zeroGamma) &&
+      structuralNodes.zeroGamma > 0
         ? structuralNodes.zeroGamma
-        : currentVwap;
-    const gammaRegime: "POSITIVE_GAMMA" | "NEGATIVE_GAMMA" =
-      resolvedNetGex > 0 && spot > resolvedZeroGamma
-        ? "POSITIVE_GAMMA"
-        : "NEGATIVE_GAMMA";
+        : null;
+    const hasLiveStructuralWalls = Boolean(
+      structuralNodes?.floorNode &&
+      structuralNodes.floorNode > 0 &&
+      structuralNodes?.ceilingNode &&
+      structuralNodes.ceilingNode > structuralNodes.floorNode
+    );
+    const gammaRegime: GammaRegime =
+      !hasLiveGex || resolvedNetGex === null
+        ? "UNKNOWN"
+        : resolvedZeroGamma !== null
+          ? resolvedNetGex > 0 && spot > resolvedZeroGamma
+            ? "POSITIVE_GAMMA"
+            : "NEGATIVE_GAMMA"
+          : resolvedNetGex > 0
+            ? "POSITIVE_GAMMA"
+            : resolvedNetGex < 0
+              ? "NEGATIVE_GAMMA"
+              : "UNKNOWN";
     const muDelta = Math.max(-8.0, Math.min(8.0, combinedDrive * 2.8));
     const sigmaC = Math.max(0.1, Math.log1p(barWeight) * 0.25);
     const safeGammaImp = Math.max(1e-4, 0.85 * W);
@@ -1072,6 +1096,9 @@ export function computeBarFlowGammaVwapSeries(
         ? Number((pdeState.netFluxJ - results[i - 6].netFluxJ!).toFixed(2))
         : 0,
       gammaRegime,
+      hasLiveGex,
+      hasLiveStructuralWalls,
+      zeroGamma: resolvedZeroGamma,
       fluxAlpha: pdeState.fluxAlpha,
       fluxRegime: pdeState.fluxRegime,
       bandSignal,

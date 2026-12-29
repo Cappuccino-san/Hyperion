@@ -11,6 +11,7 @@ import type {
   Candle5m,
   DailyTradeStore,
   DivergenceDirection,
+  ExitEvalMode,
   ExitQuoteSource,
   OptionTradePosition,
   TradeLifecycleAlert,
@@ -60,6 +61,7 @@ export function evaluateActivePositionStepA(input: {
   etTotalMinutes: number;
   sessionDate: string;
   isHistoricalBackfill?: boolean;
+  exitEvalMode?: ExitEvalMode;
   store: DailyTradeStore;
   emittedAlerts: TradeLifecycleAlert[];
 }): OptionTradePosition | null {
@@ -82,6 +84,7 @@ export function evaluateActivePositionStepA(input: {
     etTotalMinutes,
     sessionDate,
     isHistoricalBackfill,
+    exitEvalMode = "hybrid_intrabar",
     store,
     emittedAlerts,
   } = input;
@@ -95,6 +98,15 @@ export function evaluateActivePositionStepA(input: {
     !isSafeRecordKey(positionKey)
   ) {
     return null;
+  }
+  // 1A Vertical Spread Exit Hazard Guard: never reprice or exit a legacy vertical spread as a single leg.
+  if (activePos.isVerticalSpread === true || typeof activePos.spreadShortStrike === "number") {
+    console.error(
+      `[BRACKET_GUARD] Refusing single-leg repricing/exit on legacy vertical spread position ${activePos.id} ` +
+        `(${activePos.contractLabel}, shortStrike=${activePos.spreadShortStrike ?? "N/A"}). ` +
+        `Vertical spreads are disabled in live routing (1A); reconcile manually.`
+    );
+    return activePos;
   }
   const sessionBounds = getSessionBoundsEt(sessionDate);
   const isEodCutoff = etTotalMinutes >= sessionBounds.eodFlatMins;
@@ -460,6 +472,12 @@ export function evaluateActivePositionStepA(input: {
       rrRatio: activePos!.rrRatio,
       altContractNote: activePos!.altContractNote,
       isHistoricalBackfill: Boolean(isHistoricalBackfill || activePos!.originBackfill),
+      hasLiveStructuralWalls: activePos!.hasLiveStructuralWalls,
+      chainMode: activePos!.chainMode,
+      noLiveChain: activePos!.noLiveChain,
+      executionMode: activePos!.executionMode,
+      discordDeliveryStatus: "PENDING",
+      taylorNetEv: activePos!.taylorNetEv,
       eventId: stcAlertId,
       message: msg,
     };
@@ -478,17 +496,16 @@ export function evaluateActivePositionStepA(input: {
 
   const flowSnapExit = posCandle?.flowSnapshot ?? null;
   const exitChi = typeof flowSnapExit?.ceilingShareChi === "number" ? flowSnapExit.ceilingShareChi : 0.5;
-  const exitImpChi = typeof flowSnapExit?.impulseChi === "number" ? flowSnapExit.impulseChi : exitChi;
   const exitPe = typeof flowSnapExit?.pecletNumber === "number" ? flowSnapExit.pecletNumber : 0;
-  const exitImpPe = typeof flowSnapExit?.impulsePeclet === "number" ? flowSnapExit.impulsePeclet : exitPe;
   const exitFlux = typeof flowSnapExit?.netFluxJ === "number" ? flowSnapExit.netFluxJ : 0;
   const isRunnerSetup =
     activePos.setupName.includes("Bearish Zero-Gamma Flush") ||
     activePos.setupName.includes("Flux") ||
-    activePos.setupName.includes("Impulse");
+    activePos.setupName.includes("Impulse") ||
+    activePos.setupName.includes("Trend");
   const solidFluxAligned = isCall
-    ? ((exitFlux > 0 || exitImpChi > 0.72) && (exitChi > 0.85 || exitImpChi > 0.80 || exitPe >= 1.2))
-    : ((exitFlux < 0 || exitImpChi < 0.28) && (exitChi < 0.15 || exitImpChi < 0.20 || exitPe <= -1.2));
+    ? (exitFlux > 0 && (exitChi > 0.80 || exitPe >= 1.2))
+    : (exitFlux < 0 && (exitChi < 0.20 || exitPe <= -1.2));
 
   const curBarTs = posCandle?.timestamp ?? 0;
   const isNewBarAfterEntry =
@@ -571,9 +588,15 @@ export function evaluateActivePositionStepA(input: {
     activePos.lastPrevClose = posCandle.close;
   }
 
-  const exitAtr5m: number =
+  const scaledFlowAtr5m =
     typeof flowSnapExit?.atr5m === "number" && flowSnapExit.atr5m > 0
-      ? flowSnapExit.atr5m
+      ? isPosSpyScaled
+        ? Number((flowSnapExit.atr5m / 10).toFixed(4))
+        : flowSnapExit.atr5m
+      : 0;
+  const exitAtr5m: number =
+    scaledFlowAtr5m > 0
+      ? scaledFlowAtr5m
       : typeof activePos.atr5m === "number" && activePos.atr5m > 0
         ? activePos.atr5m
         : curCandleRange > 0
@@ -613,22 +636,23 @@ export function evaluateActivePositionStepA(input: {
       ? closeRefSpot - posPutWall
       : 0;
   const hasStrongBullAdvection =
-    Math.max(exitChi, exitImpChi) >= 0.65 &&
+    exitChi >= 0.65 &&
     exitFlux > 0 &&
-    Math.max(exitPe, exitImpPe) >= 1.5;
+    exitPe >= 1.5;
   const hasStrongBearAdvection =
-    Math.min(exitChi, exitImpChi) <= 0.35 &&
+    exitChi <= 0.35 &&
     exitFlux < 0 &&
-    Math.min(exitPe, exitImpPe) <= -1.5;
+    exitPe <= -1.5;
+  const minAlignedWallRoom = Math.max(0.5, 3.0 * exitAtr5m);
   const isAlignedTrendRegime = isCall
     ? ((posZeroGamma > 0 && closeRefSpot > posZeroGamma) || hasStrongBullAdvection) &&
       onFavorableSideOfVwap &&
       (exitChi > 0.55 || exitFlux > 0) &&
-      (posCallWall <= 0 || remainingWallDist >= 3.0)
+      (posCallWall <= 0 || remainingWallDist >= minAlignedWallRoom)
     : ((posZeroGamma > 0 && closeRefSpot < posZeroGamma) || hasStrongBearAdvection) &&
       onFavorableSideOfVwap &&
       (exitChi < 0.45 || exitFlux < 0) &&
-      (posPutWall <= 0 || remainingWallDist >= 3.0);
+      (posPutWall <= 0 || remainingWallDist >= minAlignedWallRoom);
   const isTrendRunnerActive = isRunnerSetup || isAlignedTrendRegime;
 
   // Trend Runner Mode: Structural Flow VWAP / SMA34 / Prior-5m-Bar trailing stops (evaluated strictly on 5m close)
@@ -648,9 +672,10 @@ export function evaluateActivePositionStepA(input: {
       }
     }
     if (prevPeakOptionPnlPct >= 120 || progressToWall >= 0.65) {
+      const barTrailBuf = Math.max(0.05, Number((0.2 * exitAtr5m).toFixed(2)));
       const barTrail = isCall
-        ? Number(((resolvedPrevLow ?? posCandle.low) - 0.15).toFixed(2))
-        : Number(((resolvedPrevHigh ?? posCandle.high) + 0.15).toFixed(2));
+        ? Number(((resolvedPrevLow ?? posCandle.low) - barTrailBuf).toFixed(2))
+        : Number(((resolvedPrevHigh ?? posCandle.high) + barTrailBuf).toFixed(2));
       const stage2Candidates = [barTrail];
       if (exitFlowVwap > 0) stage2Candidates.push(exitFlowVwap);
       if (typeof posCandle.sma34 === "number" && posCandle.sma34 > 0) stage2Candidates.push(posCandle.sma34);
@@ -699,8 +724,10 @@ export function evaluateActivePositionStepA(input: {
     ((etHours === 10 && etMinutes >= 45) || etHours === 11);
   const isElapsedChopTimeStop = rawHeldMin >= 30 && rawHeldMin <= 90;
 
-  // Strict pessimistic intrabar evaluation of Profit Lock (+28% -> +12%) and Fixed TP50 (+50%)
-  // evaluated intrabar at Bid (`evaluateOnCloseOnly: false`) BEFORE raising peakOptionPnlPct.
+  // Hybrid Exit Evaluation:
+  // - Initial +40% -> +10% lock evaluated on 5m close only
+  // - High-MFE runner tiers (>= +60%, >= +100%) evaluated intrabar at Bid (unless exitEvalMode === "pure_close_only")
+  // - Fixed +50% TP cap DISABLED in aligned TREND regimes so runners & MFE harvests execute
   const ratchetEval = evaluateOptionProfitRatchet({
     isCall,
     prevPeakOptionPnlPct,
@@ -715,19 +742,30 @@ export function evaluateActivePositionStepA(input: {
     isAlignedTrendRegime,
     heldMinutes: rawHeldMin,
     onFavorableSideOfVwap,
-    evaluateOnCloseOnly: false,
-    fixedTpHarvestPct: 50,
+    exitEvalMode,
+    fixedTpHarvestPct: isAlignedTrendRegime ? null : 50,
     prevPeakSpotMfePct,
     peakSpotMfePct: activePos.peakFavorableSpotMfePct ?? 0,
   });
 
-  // 25m Failed-Impulse Exit (replaces legacy 75m -38% stall stop):
-  // if heldMinutes >= 25 && peakOptionPnlPct < 20 && currentOptionPnlPct <= -15, exit at Bid.
+  // 30m Spot Invalidation Stall Exit (replaces flat-spot 25m / -15% stall):
+  // Fires on confirmed 5m close when held >= 30m, peak spot MFE < +0.5 * atr5m, AND spot closes across flowVwap.
+  const peakSpotMfeDollars =
+    ((activePos.peakFavorableSpotMfePct ?? 0) / 100) * Math.max(0.01, activePos.btoSpotPrice);
+  const spotMfeAtr = exitAtr5m > 0 ? peakSpotMfeDollars / exitAtr5m : 0;
+  const closedAcrossFlowVwap = !onFavorableSideOfVwap;
+  const isSpotInvalidationStall =
+    rawHeldMin >= Math.max(30, STALL_STOP_MINUTES) &&
+    spotMfeAtr < 0.5 &&
+    closedAcrossFlowVwap &&
+    (!posCandle || isNewBarAfterEntry);
+
   const earlyStallEval = evaluateOptionRiskStop({
     entryPrice: entryFillPrice,
     currentPrice: exitFillPrice,
     heldMinutes: rawHeldMin,
     peakPnlPct: ratchetEval.nextPeakOptionPnlPct,
+    stallMinutes: 999_999,
   });
 
   if (
@@ -770,10 +808,10 @@ export function evaluateActivePositionStepA(input: {
       true
     );
   }
-  // 1C. STC: 25M FAILED-IMPULSE EXIT (held >= 25m && peak < 20% && current <= -15% at Bid)
-  else if (earlyStallEval.triggered && earlyStallEval.reason === "OPTION_STALL_STOP_25") {
+  // 1C. STC: 30M SPOT INVALIDATION STALL (held >= 30m, peak spot MFE < +0.5*ATR5m, and 5m close across FlowVWAP)
+  else if (isSpotInvalidationStall) {
     closePosition(
-      `EARLY FAILED-IMPULSE EXIT (${STALL_STOP_MINUTES}M <20% MFE <=-${earlyStallEval.activeStopLossPct}%)`
+      `SPOT INVALIDATION STALL (${Math.max(30, STALL_STOP_MINUTES)}M <0.5x ATR MFE + VWAP CROSS)`
     );
   }
   // 1D. STC: BOUNDARY_FLUX_REVERSAL_LOCK (confirmed 5m bar close; shielded during opening 15m aligned trend)
@@ -787,11 +825,16 @@ export function evaluateActivePositionStepA(input: {
   ) {
     closePosition("BOUNDARY_FLUX_REVERSAL_LOCK");
   }
-  // 1E. STC: STAGE 3 STRUCTURAL WALL HARVEST (PUT WALL / CALL WALL within $0.35)
+  // 1E. STC: STAGE 3 STRUCTURAL WALL HARVEST (PUT WALL / CALL WALL within 0.4 * atr5m)
   else if (
     pnlOptionPct >= 25 &&
-    ((!isCall && posPutWall > 0 && posPutWall < activePos.btoSpotPrice && posSpotPrice <= posPutWall + 0.35) ||
-      (isCall && posCallWall > activePos.btoSpotPrice && posSpotPrice >= posCallWall - 0.35))
+    ((!isCall &&
+      posPutWall > 0 &&
+      posPutWall < activePos.btoSpotPrice &&
+      posSpotPrice <= posPutWall + Math.max(0.10, 0.4 * exitAtr5m)) ||
+      (isCall &&
+        posCallWall > activePos.btoSpotPrice &&
+        posSpotPrice >= posCallWall - Math.max(0.10, 0.4 * exitAtr5m)))
   ) {
     closePosition("STRUCTURAL WALL TARGET HARVEST");
   }
@@ -821,7 +864,7 @@ export function evaluateActivePositionStepA(input: {
         posSpotPrice <= posPutWall * 1.0012 &&
         (favMove >= exitMetrics.wallProximityBuffer || pnlOptionPct >= 25) &&
         (divergence5m === "BULL" ||
-          exitImpChi >= 0.60 ||
+          exitChi >= 0.60 ||
           Boolean(posCandle && posCandle.close > posCandle.open))) ||
        divergence5m === "BULL" ||
        Boolean(
@@ -884,9 +927,7 @@ export function evaluateActivePositionStepA(input: {
       : isBreakeven
         ? "BREAKEVEN STOP HIT"
         : isOptionHardStop
-          ? earlyStallEval.reason === "OPTION_STALL_STOP_25"
-            ? `EARLY FAILED-IMPULSE EXIT (${STALL_STOP_MINUTES}M <20% MFE <=-${earlyStallEval.activeStopLossPct}%)`
-            : "OPTION HARD STOP HIT (-45% MAX LOSS)"
+          ? "OPTION HARD STOP HIT (-45% MAX LOSS)"
           : "STOP LOSS / LEVEL INVALIDATION";
     closePosition(reason);
   }

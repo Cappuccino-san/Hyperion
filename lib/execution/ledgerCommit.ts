@@ -26,29 +26,7 @@ const globalForGaiaDiscord = globalThis as unknown as {
   __hyperionDispatchedDate?: string;
 };
 
-export function getGaiaDiscordDedupState(): {
-  dispatchedSet: Set<string>;
-  syncDate: (resolvedDate: string) => Set<string>;
-} {
-  if (!globalForGaiaDiscord.__hyperionDispatchedGaiaKeys) {
-    globalForGaiaDiscord.__hyperionDispatchedGaiaKeys = new Set<string>();
-  }
-  return {
-    dispatchedSet: globalForGaiaDiscord.__hyperionDispatchedGaiaKeys,
-    syncDate: (resolvedDate: string) => {
-      if (!globalForGaiaDiscord.__hyperionDispatchedGaiaKeys) {
-        globalForGaiaDiscord.__hyperionDispatchedGaiaKeys = new Set<string>();
-      }
-      if (globalForGaiaDiscord.__hyperionDispatchedDate !== resolvedDate) {
-        globalForGaiaDiscord.__hyperionDispatchedDate = resolvedDate;
-        globalForGaiaDiscord.__hyperionDispatchedGaiaKeys.clear();
-      }
-      return globalForGaiaDiscord.__hyperionDispatchedGaiaKeys;
-    },
-  };
-}
-
-export function clearGaiaDiscordDedupCache(): void {
+function clearGaiaDiscordDedupCache(): void {
   globalForGaiaDiscord.__hyperionDispatchedGaiaKeys?.clear();
   delete globalForGaiaDiscord.__hyperionDispatchedDate;
 }
@@ -198,7 +176,63 @@ export function purgeZombieToClosed(
   pos.pnlSpotPct = spotMovePct;
   pos.pnlOptionPct = pnlOptPct;
   pos.exitReason = `${reason}${bounds.isEarlyClose ? " (EARLY CLOSE)" : ""}`;
-  pos.originBackfill = pos.originBackfill ?? true;
+  pos.originBackfill = pos.originBackfill ?? false;
+
+  // 1A: Emit a real SELL_TO_CLOSE alert on zombie/emergency flattens instead of closing silently
+  const stcAlertId = `${pos.id}-stc`;
+  const alreadyHasStc = store.alerts.some((a) => a.id === stcAlertId);
+  if (!alreadyHasStc) {
+    const optPnlStr = ` (${pnlOptPct >= 0 ? "+" : ""}${pnlOptPct}%)`;
+    const stcAlert: TradeLifecycleAlert = {
+      id: stcAlertId,
+      timestamp: pos.closedAt,
+      ts: cappedTs,
+      ticker: pos.ticker || ticker,
+      action: "SELL_TO_CLOSE",
+      contractType: pos.contractType,
+      contractLabel: pos.contractLabel,
+      strike: pos.strike,
+      expiration: pos.expiration,
+      expHuman: pos.expHuman,
+      robinhoodExp: pos.robinhoodExp,
+      robinhoodTab: pos.robinhoodTab,
+      setupName: pos.setupName,
+      reason: pos.exitReason,
+      status: "CLOSED",
+      spotPrice: pos.closedSpotPrice,
+      btoSpotPrice: pos.btoSpotPrice,
+      target1Spot: pos.target1Spot,
+      target2Spot: pos.target2Spot,
+      stopLossSpot: pos.stopLossSpot,
+      optionMid: exitMid,
+      optionBid: exitMid,
+      optionAsk: Number((exitMid + 0.02).toFixed(2)),
+      btoOptionMid: pos.btoOptionMid,
+      btoOptionAsk: entryAsk,
+      closedOptionBid: exitMid,
+      exitQuoteSource: "BS_FALLBACK",
+      contractsQty: pos.contractsQty,
+      remainingQty: 0,
+      totalOutlay: pos.totalOutlay,
+      pnlSpotPct: spotMovePct,
+      pnlOptionPct: pnlOptPct,
+      rrRatio: pos.rrRatio,
+      altContractNote: pos.altContractNote,
+      isHistoricalBackfill: Boolean(pos.originBackfill),
+      hasLiveStructuralWalls: pos.hasLiveStructuralWalls,
+      chainMode: pos.chainMode,
+      noLiveChain: pos.noLiveChain,
+      executionMode: pos.executionMode,
+      discordDeliveryStatus: "PENDING",
+      eventId: stcAlertId,
+      message: `🔴 STC · ${pos.contractLabel} [${pos.exitReason}] @ $${pos.closedSpotPrice.toFixed(
+        2
+      )} · Ask $${entryAsk.toFixed(2)} → Bid $${exitMid.toFixed(2)}${optPnlStr} · Spot ${
+        spotMovePct >= 0 ? "+" : ""
+      }${spotMovePct.toFixed(2)}%`,
+    };
+    store.alerts.push(stcAlert);
+  }
 
   store.closedPositions.unshift(pos);
   delete store.activePositions[ticker];

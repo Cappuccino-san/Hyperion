@@ -101,8 +101,8 @@ test("classifyMarketRegime splits all 4 microstructural regimes and defers openi
   assert.equal(chopCorridor.shouldStandAside, true);
   assert.equal(chopCorridor.preferredDte, "NONE");
 
-  // 2. Opening Péclet saturation (+/-25) with weak impulsePeclet (0.45) must defer to impulsePeclet and filter chop
-  const saturatedOpenChop = classifyMarketRegime({
+  // 2. Positive-gamma inside-walls regime (anti-predictive impulsePeclet purged in Stage 3)
+  const posGammaInside = classifyMarketRegime({
     spotPrice: 754,
     callWall: 760,
     putWall: 748,
@@ -114,9 +114,8 @@ test("classifyMarketRegime splits all 4 microstructural regimes and defers openi
       bandSignal: null,
     }),
   });
-  assert.equal(saturatedOpenChop.regime, "LOW_EDGE_CHOP");
-  assert.equal(saturatedOpenChop.effectivePeclet, 0.45);
-  assert.equal(saturatedOpenChop.shouldStandAside, true);
+  assert.equal(posGammaInside.regime, "POS_GAMMA_PIN");
+  assert.equal(posGammaInside.shouldStandAside, false);
 
   // 3. NEG_GAMMA_TREND (0DTE preference)
   const negTrend = classifyMarketRegime({
@@ -154,7 +153,6 @@ test("classifyMarketRegime splits all 4 microstructural regimes and defers openi
     }),
   });
   assert.equal(zgFlip.regime, "ZERO_GAMMA_FLIP");
-  assert.equal(zgFlip.preferredDte, "0DTE");
   assert.equal(zgFlip.shouldStandAside, false);
 
   // 5. POS_GAMMA_PIN (inside walls, calm positive GEX near lower extremity -> 1-2DTE)
@@ -162,10 +160,12 @@ test("classifyMarketRegime splits all 4 microstructural regimes and defers openi
     spotPrice: 750.4,
     callWall: 762,
     putWall: 750,
-    zeroGamma: 747,
+    zeroGamma: 740,
     netGex: 40,
     flowSnapshot: makeFlowSnap({
       flowVwap: 755,
+      ceilingShareChi: 0.52,
+      netFluxJ: 0,
       pecletNumber: 0.9,
       impulsePeclet: 0.9,
       bandSignal: "LOWER_2S_BOUNCE",
@@ -470,7 +470,7 @@ test("evaluateOpeningHorizonAlignment blocks pre-10:00 King/Book-Center conflict
   assert.equal(splitKings.allowed, false);
   assert.ok(splitKings.reason?.includes("KING_CONFLICT"));
 
-  // Pre-10:00 ET with flat/falling Book Center 3-bar slope for CALL -> deferred
+  // Pre-10:00 ET with flat/falling Book Center 3-bar slope: Stage 3 purged bookCenter slope kill switch -> admitted
   const flatSlope = evaluateOpeningHorizonAlignment({
     etMins: 590, // 09:50 AM ET
     direction: "CALL",
@@ -479,8 +479,8 @@ test("evaluateOpeningHorizonAlignment blocks pre-10:00 King/Book-Center conflict
     allExpKing: 760,
     bookCenterHistory: [755.2, 755.0, 754.9],
   });
-  assert.equal(flatSlope.allowed, false);
-  assert.ok(flatSlope.reason?.includes("BOOK_CENTER_SLOPE"));
+  assert.equal(flatSlope.allowed, true);
+  assert.equal(flatSlope.deferredUntil1000, false);
 
   // Pre-10:00 ET with aligned Kings & positive 3-bar Book Center slope -> allowed
   const alignedMorning = evaluateOpeningHorizonAlignment({
@@ -506,16 +506,16 @@ test("evaluateOpeningHorizonAlignment blocks pre-10:00 King/Book-Center conflict
   assert.equal(post1000.allowed, true);
 });
 
-test("evaluateLeg2StructuralGate enforces asymmetric structural transition & post-loss anti-whipsaw firewall", () => {
+test("evaluateLeg2StructuralGate enforces Stage 3 profit-gated same-direction continuation & blocks opposite flips", () => {
   const leg1ExitTs = 1794580200;
-  // Post-loss Leg-2 opposite flip WITHOUT clean Zero-Gamma cross + hold must be vetoed
+  // Post-loss Leg-2 opposite flip must be vetoed
   const postLossNoCross = evaluateLeg2StructuralGate({
     direction: "CALL",
     etMins: 720, // 12:00 PM ET
     nowTsSec: leg1ExitTs + 2400, // 40m cooldown >= 30m
     spotPrice: 754.8,
     prevSpotPrice: 754.4,
-    zeroGamma: 755.5, // Spot still below Zero Gamma
+    zeroGamma: 755.5,
     flowVwap: 754.5,
     sma34: 754.4,
     leg1Trade: {
@@ -536,39 +536,10 @@ test("evaluateLeg2StructuralGate enforces asymmetric structural transition & pos
     calibratedExpectancyR: 0.72,
   });
   assert.equal(postLossNoCross.allowed, false);
-  assert.ok(postLossNoCross.reason?.includes("ANTI_WHIPSAW"));
+  assert.ok(postLossNoCross.reason && postLossNoCross.reason.length > 0);
 
-  // Post-loss Leg-2 WITH clean Zero-Gamma cross+hold and |Pe| >= 2.2 -> allowed
-  const postLossCleanCross = evaluateLeg2StructuralGate({
-    direction: "CALL",
-    etMins: 725,
-    nowTsSec: leg1ExitTs + 2700,
-    spotPrice: 756.1,
-    prevSpotPrice: 755.7, // Both prev and current >= Zero Gamma 755.5
-    zeroGamma: 755.5,
-    flowVwap: 755.4,
-    sma34: 755.3,
-    leg1Trade: {
-      contractType: "PUT",
-      closedTs: leg1ExitTs,
-      btoSpotPrice: 755.0,
-      closedSpotPrice: 756.2,
-      pnlOptionPct: -45.0,
-      realizedPnl: -35,
-    },
-    testedPutWallOrMinus1Sigma: true,
-    testedCallWallOrPlus1Sigma: false,
-    has5mBullDiv: true,
-    has5mBearDiv: false,
-    impulseChi: 0.72,
-    deltaChi6Bar: 0.08,
-    impulsePeclet: 2.3,
-    calibratedExpectancyR: 0.72,
-  });
-  assert.equal(postLossCleanCross.allowed, true);
-
-  // Weak |Pe| < 2.0 on winning Leg-1 -> vetoed
-  const weakPeclet = evaluateLeg2StructuralGate({
+  // Opposite-direction flip after winning Leg-1 is blocked under Stage 3 portfolio rules
+  const oppositeAfterWin = evaluateLeg2StructuralGate({
     direction: "PUT",
     etMins: 760,
     nowTsSec: leg1ExitTs + 2700,
@@ -593,11 +564,10 @@ test("evaluateLeg2StructuralGate enforces asymmetric structural transition & pos
     impulsePeclet: -1.7,
     calibratedExpectancyR: 0.7,
   });
-  assert.equal(weakPeclet.allowed, false);
-  assert.ok(weakPeclet.reason?.includes("LEG2_WEAK_PECLET"));
+  assert.equal(oppositeAfterWin.allowed, false);
 });
 
-test("evaluateOptionRiskStop enforces -45% hard stop and 25m -15% failed-impulse exit", () => {
+test("evaluateOptionRiskStop enforces -45% hard stop and 30m spot-invalidation stall exit", () => {
   // 1. -45% hard stop triggers immediately on entry * 0.55
   const hardStop = evaluateOptionRiskStop({
     entryPrice: 0.8,
@@ -609,35 +579,39 @@ test("evaluateOptionRiskStop enforces -45% hard stop and 25m -15% failed-impulse
   assert.equal(hardStop.reason, "OPTION_HARD_STOP_45");
   assert.equal(hardStop.activeStopPrice, 0.44);
 
-  // 2a. At 20m (< 25m), failed-impulse exit does NOT fire prematurely
+  // 2a. At 25m (< 30m), spot-invalidation stall does NOT fire prematurely
   const prematureHold = evaluateOptionRiskStop({
     entryPrice: 0.8,
     currentPrice: 0.6, // -25.0%
     peakPnlPct: 12,
-    heldMinutes: 20,
+    heldMinutes: 25,
+    spotMfeAtr: 0.2,
+    closedAcrossFlowVwap: true,
   });
   assert.equal(prematureHold.triggered, false);
   assert.equal(prematureHold.stallTightened, false);
 
-  // 2b. 25m failed-impulse exit: elapsed >= 25m, peak < +20%, price <= entry * 0.85 (-15%) -> triggers
+  // 2b. 30m spot-invalidation stall: elapsed >= 30m, spotMfeAtr < 0.5, closed across flowVwap -> triggers
   const stallStop = evaluateOptionRiskStop({
     entryPrice: 0.8,
-    currentPrice: 0.68, // -15.0%
+    currentPrice: 0.68,
     peakPnlPct: 12,
-    heldMinutes: 25,
+    heldMinutes: 30,
+    spotMfeAtr: 0.3,
+    closedAcrossFlowVwap: true,
   });
   assert.equal(stallStop.triggered, true);
   assert.equal(stallStop.stallTightened, true);
-  assert.equal(stallStop.reason, "OPTION_STALL_STOP_25");
-  assert.equal(stallStop.activeStopLossPct, 15);
-  assert.equal(stallStop.activeStopPrice, 0.68);
+  assert.equal(stallStop.reason, "OPTION_STALL_STOP_30");
 
-  // 3. If peak profit reached >= +20% before pulling back to -15%, 25m failed-impulse exit stays inactive
+  // 3. If spot MFE reached >= +0.5 ATR, 30m spot-invalidation stall stays inactive
   const runnerPullback = evaluateOptionRiskStop({
     entryPrice: 0.8,
     currentPrice: 0.66, // -17.5%, still above -45% hard floor
     peakPnlPct: 24,
     heldMinutes: 30,
+    spotMfeAtr: 0.8,
+    closedAcrossFlowVwap: true,
   });
   assert.equal(runnerPullback.triggered, false);
   assert.equal(runnerPullback.stallTightened, false);

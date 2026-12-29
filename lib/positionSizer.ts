@@ -11,6 +11,8 @@
  *    Quantity MUST strictly be 1. Sizing 2+ contracts is mathematically impossible.
  */
 
+import type { NormalizedOptionContract } from "@/lib/optionsExposure";
+
 export interface PositionSizingResult {
   allowed: boolean;
   contractAsk: number;
@@ -24,13 +26,14 @@ export interface PositionSizingResult {
 export const MAX_SMALL_ACCOUNT_BUDGET = 100.0; // Hard dollar ceiling: strictly <= $100.00
 const MAX_OUTLAY_CENTS = 10000; // $100.00 in cents
 export const MIN_OPTION_DELTA = 0.24;
-export const MORNING_MIN_OPTION_DELTA = 0.24;
-export const INTRADAY_MIN_OPTION_DELTA = 0.35;
 export const POS_GAMMA_MIN_OPTION_DELTA = 0.35;
 export const NEG_GAMMA_MIN_OPTION_DELTA = 0.24;
 export const MAX_OPTION_DELTA = 0.50;
-export const MAX_SPREAD_TO_EDGE_RATIO = 0.22; // Hard veto: spread / max(0.05, expectedDollarMove) > 0.22
+export const MAX_VERTICAL_LONG_DELTA = 0.65;
+export const MAX_SPREAD_TO_EDGE_RATIO = 0.22; // Hard veto: round-trip spread / max(0.05, expectedDollarMove) > 0.22
 export const DEFAULT_HOLD_HORIZON_MINUTES = 30; // 6 bars (5m) expected hold horizon
+export const TRADING_MINUTES_PER_DAY = 390;
+export const DEFAULT_VERTICAL_SPREAD_WIDTH = 2.0;
 
 export type DeltaRegimeContext =
   | string
@@ -45,7 +48,7 @@ export interface TaylorPayoffEvaluation {
   allowed: boolean;
   expectedDollarMove: number;
   thetaDragDollars: number;
-  halfSpreadDollars: number;
+  roundTripSpreadDollars: number;
   netDollarEdge: number;
   netEvPerDollarAsk: number;
   spreadToEdgeRatio: number;
@@ -100,31 +103,59 @@ export function isDeltaInTargetBand(
   return absDelta >= minDelta && absDelta <= MAX_OPTION_DELTA;
 }
 
+function resolveAbsThetaPerMinute(thetaPerMinute?: number, dailyTheta?: number): number {
+  if (typeof thetaPerMinute === "number" && Number.isFinite(thetaPerMinute)) {
+    return Math.abs(thetaPerMinute);
+  }
+  if (typeof dailyTheta === "number" && Number.isFinite(dailyTheta)) {
+    return Math.abs(dailyTheta) / TRADING_MINUTES_PER_DAY;
+  }
+  return 0;
+}
+
 /**
- * Second-Order Taylor Net Payoff Router:
- *   NetEV(K,T) = (|Delta| * dS_exp + 0.5 * Gamma * dS_exp^2 - |Theta| * dt_hold - 0.5 * Spread) / Ask
+ * Second-Order Taylor Net Payoff Router (Single-Leg & Vertical Debit Spreads):
+ *   Single-leg:
+ *     NetEV(K,T) = (|Delta| * dS_exp + 0.5 * Gamma * dS_exp^2 - |Theta_min| * holdMins - 1.0 * Spread) / Ask
+ *   Vertical debit spread (charges full round-trip spread across BOTH legs):
+ *     NetEV = (netExpectedMove - netThetaDrag - (longSpread + shortSpread)) / (longAsk - shortBid)
  * Paired with hard spread-to-edge veto:
- *   Spread / max(0.05, |Delta| * dS_exp + 0.5 * Gamma * dS_exp^2) > 0.22 -> VETO
+ *   roundTripSpread / max(0.05, expectedDollarMove) > 0.22 -> VETO
  */
 export function computeTaylorNetPayoff(params: {
   absDelta: number;
   gamma: number;
-  dailyTheta: number; // dollars per 390-min RTH trading day
+  dailyTheta?: number; // dollars per 390-min RTH trading day
+  thetaPerMinute?: number; // unified intraday theta in dollars per RTH minute
   bid: number;
   ask: number;
   expectedUnderlyingMove: number; // dS_exp in dollars (> 0)
   holdMinutes?: number;
   minDelta?: number;
+  maxDelta?: number;
+  shortLeg?: {
+    absDelta: number;
+    gamma: number;
+    dailyTheta?: number;
+    thetaPerMinute?: number;
+    bid: number;
+    ask: number;
+  };
+  spreadWidth?: number;
 }): TaylorPayoffEvaluation {
   const {
     absDelta,
     gamma,
     dailyTheta,
+    thetaPerMinute,
     bid,
     ask,
     expectedUnderlyingMove,
     holdMinutes = DEFAULT_HOLD_HORIZON_MINUTES,
     minDelta = MIN_OPTION_DELTA,
+    maxDelta,
+    shortLeg,
+    spreadWidth,
   } = params;
 
   if (!Number.isFinite(ask) || ask <= 0 || !Number.isFinite(bid) || bid < 0 || bid > ask) {
@@ -132,20 +163,22 @@ export function computeTaylorNetPayoff(params: {
       allowed: false,
       expectedDollarMove: 0,
       thetaDragDollars: 0,
-      halfSpreadDollars: 0,
+      roundTripSpreadDollars: 0,
       netDollarEdge: 0,
       netEvPerDollarAsk: -1,
       spreadToEdgeRatio: Infinity,
       rejectionReason: "INVALID_QUOTE",
     };
   }
+
+  const effectiveMaxDelta = maxDelta ?? (shortLeg ? MAX_VERTICAL_LONG_DELTA : MAX_OPTION_DELTA);
   const absD = Math.abs(absDelta);
-  if (!Number.isFinite(absD) || absD < minDelta || absD > MAX_OPTION_DELTA) {
+  if (!Number.isFinite(absD) || absD < minDelta || absD > effectiveMaxDelta) {
     return {
       allowed: false,
       expectedDollarMove: 0,
       thetaDragDollars: 0,
-      halfSpreadDollars: 0,
+      roundTripSpreadDollars: 0,
       netDollarEdge: 0,
       netEvPerDollarAsk: -1,
       spreadToEdgeRatio: Infinity,
@@ -158,21 +191,81 @@ export function computeTaylorNetPayoff(params: {
     Number.isFinite(expectedUnderlyingMove) ? Math.abs(expectedUnderlyingMove) : 0.01
   );
   const safeGamma = Number.isFinite(gamma) && gamma > 0 ? gamma : 0;
-  const expectedDollarMove = absD * dS + 0.5 * safeGamma * dS * dS;
-  const spread = Math.max(0, ask - bid);
-  const halfSpreadDollars = 0.5 * spread;
-  const dtHoldDays = Math.max(5, holdMinutes) / 390;
-  const thetaDragDollars = Math.abs(Number.isFinite(dailyTheta) ? dailyTheta : 0) * dtHoldDays;
-  const netDollarEdge = expectedDollarMove - thetaDragDollars - halfSpreadDollars;
-  const netEvPerDollarAsk = netDollarEdge / ask;
-  const spreadToEdgeRatio = spread / Math.max(0.05, expectedDollarMove);
+  const longSpread = Math.max(0, ask - bid);
+  const longThetaPerMin = resolveAbsThetaPerMinute(thetaPerMinute, dailyTheta);
+  const effectiveHoldMins = Math.max(5, Number.isFinite(holdMinutes) ? holdMinutes : DEFAULT_HOLD_HORIZON_MINUTES);
+
+  let expectedDollarMove: number;
+  let thetaDragDollars: number;
+  let roundTripSpreadDollars: number;
+  let costBasis: number;
+
+  if (shortLeg) {
+    if (
+      !Number.isFinite(shortLeg.ask) ||
+      shortLeg.ask <= 0 ||
+      !Number.isFinite(shortLeg.bid) ||
+      shortLeg.bid < 0 ||
+      shortLeg.bid > shortLeg.ask
+    ) {
+      return {
+        allowed: false,
+        expectedDollarMove: 0,
+        thetaDragDollars: 0,
+        roundTripSpreadDollars: 0,
+        netDollarEdge: 0,
+        netEvPerDollarAsk: -1,
+        spreadToEdgeRatio: Infinity,
+        rejectionReason: "INVALID_QUOTE",
+      };
+    }
+    const netDebitAsk = ask - shortLeg.bid;
+    if (!Number.isFinite(netDebitAsk) || netDebitAsk <= 0) {
+      return {
+        allowed: false,
+        expectedDollarMove: 0,
+        thetaDragDollars: 0,
+        roundTripSpreadDollars: 0,
+        netDollarEdge: 0,
+        netEvPerDollarAsk: -1,
+        spreadToEdgeRatio: Infinity,
+        rejectionReason: "INVALID_QUOTE",
+      };
+    }
+    const shortAbsD = Number.isFinite(shortLeg.absDelta) ? Math.abs(shortLeg.absDelta) : 0;
+    const shortGamma = Number.isFinite(shortLeg.gamma) && shortLeg.gamma > 0 ? shortLeg.gamma : 0;
+    const netDelta = Math.max(0, absD - shortAbsD);
+    const netGamma = safeGamma - shortGamma;
+    const rawMove = Math.max(0, netDelta * dS + 0.5 * netGamma * dS * dS);
+    expectedDollarMove =
+      typeof spreadWidth === "number" && Number.isFinite(spreadWidth) && spreadWidth > netDebitAsk
+        ? Math.min(spreadWidth - netDebitAsk, rawMove)
+        : rawMove;
+
+    const shortSpread = Math.max(0, shortLeg.ask - shortLeg.bid);
+    roundTripSpreadDollars = longSpread + shortSpread;
+
+    const shortThetaPerMin = resolveAbsThetaPerMinute(shortLeg.thetaPerMinute, shortLeg.dailyTheta);
+    const netThetaPerMin = Math.max(0, longThetaPerMin - shortThetaPerMin);
+    thetaDragDollars = netThetaPerMin * effectiveHoldMins;
+    costBasis = netDebitAsk;
+  } else {
+    expectedDollarMove = absD * dS + 0.5 * safeGamma * dS * dS;
+    roundTripSpreadDollars = longSpread;
+    thetaDragDollars = longThetaPerMin * effectiveHoldMins;
+    costBasis = ask;
+  }
+
+  const netDollarEdge = expectedDollarMove - thetaDragDollars - roundTripSpreadDollars;
+  const netEvPerDollarAsk = netDollarEdge / costBasis;
+  const spreadToEdgeRatio = roundTripSpreadDollars / Math.max(0.05, expectedDollarMove);
 
   if (spreadToEdgeRatio > MAX_SPREAD_TO_EDGE_RATIO) {
     return {
       allowed: false,
       expectedDollarMove,
       thetaDragDollars,
-      halfSpreadDollars,
+      roundTripSpreadDollars,
       netDollarEdge,
       netEvPerDollarAsk,
       spreadToEdgeRatio,
@@ -184,7 +277,7 @@ export function computeTaylorNetPayoff(params: {
       allowed: false,
       expectedDollarMove,
       thetaDragDollars,
-      halfSpreadDollars,
+      roundTripSpreadDollars,
       netDollarEdge,
       netEvPerDollarAsk,
       spreadToEdgeRatio,
@@ -196,12 +289,192 @@ export function computeTaylorNetPayoff(params: {
     allowed: true,
     expectedDollarMove,
     thetaDragDollars,
-    halfSpreadDollars,
+    roundTripSpreadDollars,
     netDollarEdge,
     netEvPerDollarAsk,
     spreadToEdgeRatio,
     rejectionReason: null,
   };
+}
+
+/**
+ * @deprecated Near-ATM vertical debit spreads are disabled in live & shadow routing
+ * until full dual-leg exit repricing is audited and verified.
+ * Returns `false` by default (only enabled if explicitly forced via `ALLOW_VERTICAL_SPREADS=true`).
+ */
+export function isVerticalSpreadsAllowed(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  const flag = env.ALLOW_VERTICAL_SPREADS?.trim().toLowerCase();
+  return flag === "true" || flag === "1" || flag === "yes";
+}
+
+export interface VerticalSpreadContract {
+  structure: "VERTICAL_DEBIT_SPREAD";
+  optionType: "C" | "P";
+  expiration: string;
+  width: number;
+  longLeg: NormalizedOptionContract;
+  shortLeg: NormalizedOptionContract;
+  netDebitAsk: number; // longAsk - shortBid (entry cost per share)
+  netCreditBid: number; // longBid - shortAsk (liquidation value per share)
+  roundTripSpread: number; // (longAsk - longBid) + (shortAsk - shortBid)
+  maxRiskDollars: number; // netDebitAsk * 100 (strictly <= $100.00)
+  maxProfitDollars: number; // (width - netDebitAsk) * 100
+  netDelta: number;
+  netGamma: number;
+  netThetaPerMinute: number;
+  netDailyTheta: number;
+  taylorEval: TaylorPayoffEvaluation;
+}
+
+/**
+ * Builds and prices the highest-NetEV near-ATM $2 vertical debit spread (<= $100 max risk).
+ * Charges full round-trip bid-ask spread across BOTH legs in NetEV and entry/exit pricing.
+ */
+export function buildNearAtmVerticalDebitSpread(params: {
+  contracts: ReadonlyArray<NormalizedOptionContract>;
+  spot: number;
+  optionType: "C" | "P";
+  expectedUnderlyingMove: number;
+  targetWidth?: number;
+  maxRiskDollars?: number;
+  holdMinutes?: number;
+  expiration?: string;
+  env?: Record<string, string | undefined>;
+}): VerticalSpreadContract | null {
+  const {
+    contracts,
+    spot,
+    optionType,
+    expectedUnderlyingMove,
+    targetWidth = DEFAULT_VERTICAL_SPREAD_WIDTH,
+    maxRiskDollars = MAX_SMALL_ACCOUNT_BUDGET,
+    holdMinutes = DEFAULT_HOLD_HORIZON_MINUTES,
+    expiration,
+    env,
+  } = params;
+
+  if (!isVerticalSpreadsAllowed(env)) return null;
+  if (!Array.isArray(contracts) || contracts.length < 2 || !Number.isFinite(spot) || spot <= 0) {
+    return null;
+  }
+  const safeWidth = Math.max(0.5, Number.isFinite(targetWidth) ? targetWidth : DEFAULT_VERTICAL_SPREAD_WIDTH);
+  const safeMaxRisk = Math.min(MAX_SMALL_ACCOUNT_BUDGET, Math.max(1, maxRiskDollars));
+  const isCall = optionType === "C";
+
+  // Group quoted contracts of matching optionType by expiration
+  const byExp = new Map<string, NormalizedOptionContract[]>();
+  for (const c of contracts) {
+    if (!c || c.optionType !== optionType) continue;
+    if (expiration && c.expiration !== expiration) continue;
+    if (
+      !Number.isFinite(c.strike) ||
+      c.strike <= 0 ||
+      typeof c.bid !== "number" ||
+      typeof c.ask !== "number" ||
+      !Number.isFinite(c.bid) ||
+      !Number.isFinite(c.ask) ||
+      c.bid <= 0 ||
+      c.ask < c.bid
+    ) {
+      continue;
+    }
+    const list = byExp.get(c.expiration) ?? [];
+    list.push(c);
+    byExp.set(c.expiration, list);
+  }
+
+  let bestSpread: VerticalSpreadContract | null = null;
+  const maxNearAtmDist = Math.max(2.5, spot * 0.015);
+
+  for (const [exp, list] of byExp.entries()) {
+    const byStrike = new Map<number, NormalizedOptionContract>();
+    for (const c of list) {
+      byStrike.set(Number(c.strike.toFixed(2)), c);
+    }
+
+    for (const longLeg of list) {
+      if (Math.abs(longLeg.strike - spot) > maxNearAtmDist) continue;
+      const longAbsDelta = Math.abs(longLeg.delta ?? 0);
+      if (longAbsDelta < MIN_OPTION_DELTA || longAbsDelta > MAX_VERTICAL_LONG_DELTA) continue;
+
+      const targetShortStrike = Number((isCall ? longLeg.strike + safeWidth : longLeg.strike - safeWidth).toFixed(2));
+      const shortLeg = byStrike.get(targetShortStrike);
+      if (!shortLeg) continue;
+
+      const longAsk = longLeg.ask!;
+      const longBid = longLeg.bid!;
+      const shortAsk = shortLeg.ask!;
+      const shortBid = shortLeg.bid!;
+
+      const width = Number(Math.abs(shortLeg.strike - longLeg.strike).toFixed(2));
+      if (width <= 0) continue;
+
+      const netDebitAsk = Number((longAsk - shortBid).toFixed(2));
+      if (netDebitAsk <= 0 || netDebitAsk >= width) continue;
+
+      const riskDollars = Number((netDebitAsk * 100).toFixed(2));
+      if (riskDollars > safeMaxRisk + 0.001) continue;
+
+      const netCreditBid = Number(Math.max(0.01, longBid - shortAsk).toFixed(2));
+      const roundTripSpread = Number(((longAsk - longBid) + (shortAsk - shortBid)).toFixed(2));
+
+      const taylorEval = computeTaylorNetPayoff({
+        absDelta: longAbsDelta,
+        gamma: Math.max(0, longLeg.gamma ?? 0),
+        dailyTheta: longLeg.theta ?? 0,
+        bid: longBid,
+        ask: longAsk,
+        expectedUnderlyingMove,
+        holdMinutes,
+        minDelta: MIN_OPTION_DELTA,
+        maxDelta: MAX_VERTICAL_LONG_DELTA,
+        shortLeg: {
+          absDelta: Math.abs(shortLeg.delta ?? 0),
+          gamma: Math.max(0, shortLeg.gamma ?? 0),
+          dailyTheta: shortLeg.theta ?? 0,
+          bid: shortBid,
+          ask: shortAsk,
+        },
+        spreadWidth: width,
+      });
+
+      if (!taylorEval.allowed) continue;
+
+      const netDelta = Number(Math.max(0, longAbsDelta - Math.abs(shortLeg.delta ?? 0)).toFixed(4));
+      const netGamma = Number(((longLeg.gamma ?? 0) - (shortLeg.gamma ?? 0)).toFixed(5));
+      const netDailyTheta = Number(
+        (-Math.max(0, Math.abs(longLeg.theta ?? 0) - Math.abs(shortLeg.theta ?? 0))).toFixed(4)
+      );
+      const netThetaPerMinute = Number((netDailyTheta / TRADING_MINUTES_PER_DAY).toFixed(6));
+
+      const candidate: VerticalSpreadContract = {
+        structure: "VERTICAL_DEBIT_SPREAD",
+        optionType,
+        expiration: exp,
+        width,
+        longLeg,
+        shortLeg,
+        netDebitAsk,
+        netCreditBid,
+        roundTripSpread,
+        maxRiskDollars: riskDollars,
+        maxProfitDollars: Number(((width - netDebitAsk) * 100).toFixed(2)),
+        netDelta,
+        netGamma,
+        netThetaPerMinute,
+        netDailyTheta,
+        taylorEval,
+      };
+
+      if (!bestSpread || candidate.taylorEval.netEvPerDollarAsk > bestSpread.taylorEval.netEvPerDollarAsk) {
+        bestSpread = candidate;
+      }
+    }
+  }
+
+  return bestSpread;
 }
 
 export interface SizingResult {

@@ -26,6 +26,7 @@ import {
 import {
   acquireBarEvaluationLock,
   acquireBarEvaluationLockWithWait,
+  refreshBarEvaluationLock,
   releaseBarEvaluationLock,
   ensureLiveBotRunning,
   ensureMocCutoffForRemainingPositions,
@@ -513,12 +514,14 @@ export async function GET(req: NextRequest) {
         nowMs - globalForSignals.__hyperionLastGetEvalAtMs < 5_000);
     const getLockToken = shouldThrottleEval ? 0 : acquireBarEvaluationLock();
     const getClock = getEtClockNow();
-    if (getLockToken && getClock.isWeekday) {
+    const getBounds = getSessionBoundsEt(getClock.etDate);
+    if (getLockToken && getBounds.isTradingDay) {
       globalForSignals.__hyperionLastGetEvalAtMs = nowMs;
       const evalController = new AbortController();
       const evalTimeout = setTimeout(() => evalController.abort(), 12_000);
       try {
         await evaluateAllActivePositions({ signal: evalController.signal });
+        refreshBarEvaluationLock(getLockToken);
         if (ticker && isAllowedAutonomousTicker(policyTicker)) {
           const curStore = loadTradeStore();
           const hasTickerHistory =
@@ -552,9 +555,11 @@ export async function GET(req: NextRequest) {
       releaseBarEvaluationLock(getLockToken);
     }
 
+    const scopeParam = req.nextUrl.searchParams.get("scope")?.trim().toLowerCase();
+    const filterTickerForLedger = scopeParam === "all" ? undefined : ticker;
     const activePositions = getActivePositions();
-    const closedPositions = getClosedPositions(ticker);
-    const alerts = getDailyTradeAlerts(ticker);
+    const closedPositions = getClosedPositions(filterTickerForLedger);
+    const alerts = getDailyTradeAlerts(filterTickerForLedger);
     const [supervisorPolicy, postMarketAttribution, alphaPriors] = await Promise.all([
       readSupervisorPolicy(todayEt, policyTicker).catch(() => null),
       readPostMarketAttribution(todayEt, policyTicker).catch(() => null),
@@ -569,7 +574,7 @@ export async function GET(req: NextRequest) {
     );
     const rawCacheEntry = globalContractsCache.get(policyTicker);
     if (
-      getClock.isWeekday &&
+      getBounds.isTradingDay &&
       rawCacheEntry &&
       rawCacheEntry.rawContracts.length > 0 &&
       zeroTelemetry?.lastBar &&
@@ -707,8 +712,9 @@ export async function POST(req: NextRequest) {
         registerActiveTrackedTicker(body.ticker);
       }
       const syncClock = getEtClockNow();
-      if (!backfill && !syncClock.isWeekday) {
-        return NextResponse.json({ success: true, skipped: true, dispatchedCount: 0, reason: "Market closed (weekend)" });
+      const syncSessionBounds = getSessionBoundsEt(syncClock.etDate);
+      if (!backfill && !syncSessionBounds.isTradingDay) {
+        return NextResponse.json({ success: true, skipped: true, dispatchedCount: 0, reason: "Market closed (non-trading day)" });
       }
       if (!backfill && isExecutionHalted()) {
         return NextResponse.json({ success: true, skipped: true, executionLocked: true, reason: "Execution locked by pilot" });
@@ -722,6 +728,7 @@ export async function POST(req: NextRequest) {
       req.signal?.addEventListener("abort", onReqAbort, { once: true });
       const syncTimeout = setTimeout(() => syncController.abort(), 12_000);
       try {
+        refreshBarEvaluationLock(lockToken);
         const res = await syncGaiaTickerSignalsToDiscord({
           ticker: body.ticker || "SPY",
           signals: Array.isArray(body.signals) ? body.signals : [],
@@ -839,9 +846,11 @@ export async function POST(req: NextRequest) {
         candleTimestamp: body.latest5mCandle?.timestamp,
       });
       const postClock = getEtClockNow();
-      if (!backfill && !postClock.isWeekday) {
-        return NextResponse.json({ skipped: true, reason: "Market closed (weekend)", emittedAlerts: [] });
+      const postSessionBounds = getSessionBoundsEt(postClock.etDate);
+      if (!backfill && !postSessionBounds.isTradingDay) {
+        return NextResponse.json({ skipped: true, reason: "Market closed (non-trading day)", emittedAlerts: [] });
       }
+      refreshBarEvaluationLock(lockToken);
       if (!backfill && typeof body.ticker === "string" && body.ticker.trim()) {
         registerActiveTrackedTicker(body.ticker);
       }

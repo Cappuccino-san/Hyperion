@@ -382,10 +382,9 @@ export function GaiaView() {
     () =>
       extractNormalizedTradesForTicker(
         dataset?.ticker || loadedTicker,
-        effectiveServerTrades,
-        przmHudSignals
+        effectiveServerTrades
       ),
-    [dataset?.ticker, loadedTicker, effectiveServerTrades, przmHudSignals]
+    [dataset?.ticker, loadedTicker, effectiveServerTrades]
   );
 
   // Dynamic Price Domain Bounds based on Scope Preset, Zoom (yScale) and Pan (yPanOffset)

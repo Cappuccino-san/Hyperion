@@ -14,8 +14,10 @@ import {
   evaluateTradeSignals,
   evaluateAllActivePositions,
   loadTradeStore,
+  reanchorDelayedContractsToSpot,
   resolveContractsFromRawCacheEntry,
 } from "@/lib/tradeSignalEngine";
+import { DELAYED_CBOE_OFFSET_MS } from "@/lib/execution/optionPricing";
 import { fetchLiveTickQuote } from "@/lib/liveTick";
 import {
   fetchCboeDelayedChain,
@@ -26,6 +28,7 @@ import { isMarketOpen } from "@/lib/marketDataService";
 import {
   ensureLiveBotRunning,
   acquireBarEvaluationLock,
+  refreshBarEvaluationLock,
   releaseBarEvaluationLock,
   ensureMocCutoffForRemainingPositions,
   getEtClockNow,
@@ -276,6 +279,7 @@ async function fetchCboeOptions(
   if (contracts.length === 0) return null;
 
   const fetchedAtMs = cboeResult.fetchedAtMs;
+  const delayedQuoteTimestampMs = Math.max(1, fetchedAtMs - DELAYED_CBOE_OFFSET_MS);
   const rawCacheEntry = {
     rawContracts: contracts,
     referenceSpot: cboeSpotPrice,
@@ -283,12 +287,15 @@ async function fetchCboeOptions(
     quoteSource: "DELAYED_CBOE" as const,
   };
   setBoundedMapEntry(contractsCache, ticker, rawCacheEntry, 64);
-  const anchoredContracts = resolveContractsFromRawCacheEntry(
-    rawCacheEntry,
-    spotPrice,
-    Date.now(),
-    impliedVolatility
-  );
+  const anchoredContracts = reanchorDelayedContractsToSpot({
+    contracts,
+    referenceSpot: cboeSpotPrice,
+    liveSpot: spotPrice,
+    nowMs: Date.now(),
+    fetchedAtMs,
+    quoteTimestampMs: delayedQuoteTimestampMs,
+    fallbackIv: impliedVolatility,
+  });
   const extendedQuote = await fetchExtendedQuote(ticker, spotPrice);
 
   const analytics = computeOptionsAnalytics({
@@ -362,6 +369,7 @@ async function attachIntraday(
     try {
       // Guard and evaluate all active positions across all tickers first
       await evaluateAllActivePositions({ signal: evalController.signal });
+      refreshBarEvaluationLock(hasLock);
 
       const rawCacheEntry = contractsCache.get(payload.ticker);
       const contracts = resolveContractsFromRawCacheEntry(
@@ -374,7 +382,8 @@ async function attachIntraday(
         payload.spotPrice > 0 && typeof payload.spotLagDollars === "number"
           ? Math.abs(payload.spotLagDollars) / payload.spotPrice
           : 0;
-      const isQuoteFreshForEntry = !payload.isStale && spotLagPct <= 0.015;
+      const isQuoteFreshForEntry = !payload.isStale && spotLagPct <= 0.0035;
+      const hasLiveStructuralWalls = Boolean(tacticalLevels.hasLiveStructuralWalls);
 
       const tradeRes =
         isQuoteFreshForEntry && isAllowedAutonomousTicker(payload.ticker)
@@ -396,6 +405,8 @@ async function attachIntraday(
         allExpKing: payload.kingNode?.allExpKing ?? payload.kingByFilter?.ALL?.strike,
         bookCenter: tacticalLevels.bookCenter,
         netGex: tacticalLevels.netGexMillions,
+        hasLiveStructuralWalls,
+        chainMode: hasLiveStructuralWalls ? "LIVE_GEX" : "NO_LIVE_CHAIN",
         contracts,
         contractsAlreadyAnchored: true,
         dataSource: payload.dataSource,
