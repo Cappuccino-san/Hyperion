@@ -107,20 +107,20 @@ test("EARLY_CLOSES_2026 enforces 11:30 ET entry cutoff, 12:55 ET MOC flat, and c
   const blackFriday = getSessionBoundsEt("2026-11-27");
   assert.equal(blackFriday.isEarlyClose, true);
   assert.equal(blackFriday.entryStartMins, 575);
-  assert.equal(blackFriday.entryCutoffMins, 605); // 10:05 ET opening-drive cutoff
+  assert.equal(blackFriday.entryCutoffMins, 690); // 11:30 ET entry cutoff on half-day
   assert.equal(blackFriday.eodFlatMins, 775); // 12:55 ET
   assert.equal(blackFriday.rthCloseMins, 780); // 13:00 ET
 
-  assert.equal(isWithinEntryWindow(604, "2026-11-27"), true);
-  assert.equal(isWithinEntryWindow(605, "2026-11-27"), false);
+  assert.equal(isWithinEntryWindow(689, "2026-11-27"), true);
+  assert.equal(isWithinEntryWindow(690, "2026-11-27"), false);
   assert.equal(isAtOrPastEodFlat(775, "2026-11-27"), true);
 
   const regularDay = getSessionBoundsEt("2026-11-17");
   assert.equal(regularDay.isEarlyClose, false);
-  assert.equal(regularDay.entryCutoffMins, 605);
+  assert.equal(regularDay.entryCutoffMins, 720);
   assert.equal(regularDay.eodFlatMins, 955);
-  assert.equal(isWithinEntryWindow(604, "2026-11-17"), true);
-  assert.equal(isWithinEntryWindow(605, "2026-11-17"), false);
+  assert.equal(isWithinEntryWindow(719, "2026-11-17"), true);
+  assert.equal(isWithinEntryWindow(720, "2026-11-17"), false);
 
   // Cap 13:20 ET on early close down to exact 12:55:00 ET (17:55:00 UTC in EST)
   const earlyClosePostTs = Math.floor(Date.parse("2026-11-27T18:20:00Z") / 1000);

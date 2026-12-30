@@ -249,7 +249,7 @@ test("P0-A2: Full 2C/2P daily capacity, 15m shakeout/win-continuation, chop kill
       },
     ];
 
-    const shakeoutTs = tClose1 + 960; // 10:01 EST (+16m >= 15m, inside < 10:05 ET window)
+    const shakeoutTs = tClose1 + 960; // 10:01 EST (+16m >= 15m, inside < 12:00 ET window)
     const reEntryRes = await evaluateTradeSignals({
       ticker: "SPY",
       spotPrice: 656.2,
@@ -425,7 +425,7 @@ test("P0-D2: Black Friday 2026-11-27 early-close bounds & EST 0DTE expiration li
   const bfBounds = getSessionBoundsEt("2026-11-27");
   assert.equal(bfBounds.isTradingDay, true);
   assert.equal(bfBounds.isEarlyClose, true);
-  assert.equal(bfBounds.entryCutoffMins, 605, "10:05 ET opening-drive entry cutoff on half-day");
+  assert.equal(bfBounds.entryCutoffMins, 690, "11:30 ET entry cutoff on half-day");
   assert.equal(bfBounds.eodFlatMins, 775, "12:55 ET MOC flat on half-day");
   assert.equal(bfBounds.rthCloseMins, 780, "13:00 ET RTH close on half-day");
 
@@ -657,7 +657,7 @@ test("P0-D1 & P0-A4: Single-writer ledger lock, SHORT_OPEN slot classification, 
   });
 });
 
-test("SPY/QQQ Autonomous Execution & Discord Allowlist Gate: blocks IWM, NVDA, and all non-SPY/QQQ tickers", async () => {
+test("SPY/QQQ/IWM Autonomous Execution & Discord Allowlist Gate: allows SPY/QQQ/IWM and blocks NVDA/TSLA", async () => {
   await withTempCacheDir(async () => {
     const detDate = "2026-11-23";
     const detTsSec = Math.floor(Date.parse("2026-11-23T15:15:00Z") / 1000);
@@ -669,15 +669,15 @@ test("SPY/QQQ Autonomous Execution & Discord Allowlist Gate: blocks IWM, NVDA, a
       prevSpotPrices: {},
     });
 
-    // 1. DEFAULT_WATCH_TICKERS & DISCORD_ALLOWED_TICKERS are strictly ["SPY", "QQQ"]
-    assert.deepEqual(Array.from(DEFAULT_WATCH_TICKERS), ["SPY", "QQQ"]);
-    assert.deepEqual(Array.from(DISCORD_ALLOWED_TICKERS), ["SPY", "QQQ"]);
+    // 1. DEFAULT_WATCH_TICKERS & DISCORD_ALLOWED_TICKERS are strictly ["SPY", "QQQ", "IWM"]
+    assert.deepEqual(Array.from(DEFAULT_WATCH_TICKERS), ["SPY", "QQQ", "IWM"]);
+    assert.deepEqual(Array.from(DISCORD_ALLOWED_TICKERS), ["SPY", "QQQ", "IWM"]);
 
-    // 2. Browsing unapproved tickers (IWM, NVDA, TSLA) never enrolls them into daemon tracking
-    assert.deepEqual(registerActiveTrackedTicker("IWM"), ["SPY", "QQQ"]);
-    assert.deepEqual(registerActiveTrackedTicker("NVDA"), ["SPY", "QQQ"]);
-    assert.deepEqual(registerActiveTrackedTicker("TSLA"), ["SPY", "QQQ"]);
-    assert.deepEqual(getActiveTrackedTickers(), ["SPY", "QQQ"]);
+    // 2. Browsing unapproved tickers (NVDA, TSLA) never enrolls them into daemon tracking
+    assert.deepEqual(registerActiveTrackedTicker("IWM"), ["SPY", "QQQ", "IWM"]);
+    assert.deepEqual(registerActiveTrackedTicker("NVDA"), ["SPY", "QQQ", "IWM"]);
+    assert.deepEqual(registerActiveTrackedTicker("TSLA"), ["SPY", "QQQ", "IWM"]);
+    assert.deepEqual(getActiveTrackedTickers(), ["SPY", "QQQ", "IWM"]);
 
     // 3. Already-open legacy position still stays visible in getActiveTrackedTickers() solely so STC/MOC can close it cleanly
     const activeStoreDate = new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" });
@@ -709,12 +709,12 @@ test("SPY/QQQ Autonomous Execution & Discord Allowlist Gate: blocks IWM, NVDA, a
       alerts: [],
       prevSpotPrices: {},
     });
-    assert.deepEqual(getActiveTrackedTickers(), ["SPY", "QQQ", "NVDA"]);
+    assert.deepEqual(getActiveTrackedTickers(), ["SPY", "QQQ", "IWM", "NVDA"]);
 
-    // 4. Outbound Discord trade & level-migration alerts hard-block non-allowlisted tickers (IWM/NVDA/TSLA)
+    // 4. Outbound Discord trade & level-migration alerts admit SPY/QQQ/IWM and hard-block non-allowlisted tickers
     assert.equal(isDiscordTickerAllowed("SPY"), true);
     assert.equal(isDiscordTickerAllowed("QQQ"), true);
-    assert.equal(isDiscordTickerAllowed("IWM"), false);
+    assert.equal(isDiscordTickerAllowed("IWM"), true);
     assert.equal(isDiscordTickerAllowed("NVDA"), false);
     assert.equal(isDiscordTickerAllowed("TSLA"), false);
 
@@ -770,10 +770,10 @@ test("SPY/QQQ Autonomous Execution & Discord Allowlist Gate: blocks IWM, NVDA, a
         const blockedJson = await routeBlocked.json();
         assert.equal(routeBlocked.status, 200);
         assert.equal(blockedJson.ignored, true);
-        assert.match(String(blockedJson.reason), /SPY and QQQ/);
+        assert.match(String(blockedJson.reason), /SPY/);
       }
 
-      for (const allowedSym of ["SPY", "QQQ"]) {
+      for (const allowedSym of ["SPY", "QQQ", "IWM"]) {
         const routeAllowed = await postDiscordRoute(
           new NextRequest("http://localhost:3000/api/discord", {
             method: "POST",

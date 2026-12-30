@@ -22,11 +22,11 @@ import {
   saveTradeStore,
 } from "@/lib/execution/ledgerCommit";
 
-export const DISCORD_ALLOWED_TICKERS = ["SPY", "QQQ"] as const;
+export const DISCORD_ALLOWED_TICKERS = ["SPY", "QQQ", "IWM"] as const;
 
 export function isDiscordTickerAllowed(rawTicker?: string): boolean {
   const cleaned = (rawTicker || "").trim().toUpperCase().replace(/^\$/, "");
-  return cleaned === "SPY" || cleaned === "QQQ";
+  return cleaned === "SPY" || cleaned === "QQQ" || cleaned === "IWM";
 }
 
 export function isAlertDispatchEligible(

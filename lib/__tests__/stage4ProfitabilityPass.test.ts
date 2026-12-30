@@ -291,18 +291,18 @@ test("Stage 4 (1A): Friday -> Monday (3 cal = 1 td) & Thu-before-Good-Friday -> 
 });
 
 // ============================================================================
-// 2A. ALLOWLIST (SPY & QQQ ALLOWED; IWM/NVDA/TSLA BLOCKED FROM EXECUTION/DISCORD)
+// 2A. ALLOWLIST (SPY, QQQ, IWM ALLOWED; NVDA/TSLA/AAPL/META BLOCKED)
 // ============================================================================
 
-test("Stage 4 (2A): Allowlist admits SPY/QQQ and strictly rejects IWM/NVDA/TSLA across daemon, gateway, and /api/discord", async () => {
-  assert.deepEqual(Array.from(DEFAULT_WATCH_TICKERS), ["SPY", "QQQ"]);
-  assert.deepEqual(Array.from(DISCORD_ALLOWED_TICKERS), ["SPY", "QQQ"]);
+test("Stage 4 (2A): Allowlist admits SPY/QQQ/IWM and strictly rejects NVDA/TSLA/AAPL/META across daemon, gateway, and /api/discord", async () => {
+  assert.deepEqual(Array.from(DEFAULT_WATCH_TICKERS), ["SPY", "QQQ", "IWM"]);
+  assert.deepEqual(Array.from(DISCORD_ALLOWED_TICKERS), ["SPY", "QQQ", "IWM"]);
 
-  for (const okTicker of ["SPY", "QQQ"]) {
+  for (const okTicker of ["SPY", "QQQ", "IWM"]) {
     assert.equal(isAllowedAutonomousTicker(okTicker), true);
     assert.equal(isDiscordTickerAllowed(okTicker), true);
   }
-  for (const badTicker of ["IWM", "NVDA", "TSLA", "AAPL", "META"]) {
+  for (const badTicker of ["NVDA", "TSLA", "AAPL", "META"]) {
     assert.equal(isAllowedAutonomousTicker(badTicker), false);
     assert.equal(isDiscordTickerAllowed(badTicker), false);
   }
@@ -310,7 +310,7 @@ test("Stage 4 (2A): Allowlist admits SPY/QQQ and strictly rejects IWM/NVDA/TSLA 
   const prevAdminToken = process.env.HYPERION_ADMIN_TOKEN;
   process.env.HYPERION_ADMIN_TOKEN = "stage4-allowlist-token";
   try {
-    for (const sym of ["SPY", "QQQ"]) {
+    for (const sym of ["SPY", "QQQ", "IWM"]) {
       const res = await postDiscordRoute(
         new NextRequest("http://localhost:3000/api/discord", {
           method: "POST",
@@ -327,7 +327,7 @@ test("Stage 4 (2A): Allowlist admits SPY/QQQ and strictly rejects IWM/NVDA/TSLA 
       assert.equal(body.validated, true);
     }
 
-    for (const sym of ["IWM", "NVDA", "TSLA"]) {
+    for (const sym of ["NVDA", "TSLA"]) {
       const res = await postDiscordRoute(
         new NextRequest("http://localhost:3000/api/discord", {
           method: "POST",
@@ -349,24 +349,29 @@ test("Stage 4 (2A): Allowlist admits SPY/QQQ and strictly rejects IWM/NVDA/TSLA 
 });
 
 // ============================================================================
-// 3A. OPENING-DRIVE ENTRY WINDOW (< 10:05 ET) & STRICT FLOW VWAP CROSS LAG <= 15m
+// 3A. MORNING-SESSION ENTRY WINDOW (< 12:00 ET) & STRICT FLOW VWAP CROSS LAG <= 15m
 // ============================================================================
 
-test("Stage 4 (3A): Entry window admits 09:35–10:04 ET (opening drive) & blocks >= 10:05 ET; strict VWAP cross <= 15m admitted & > 15m blocked even after noisy bar turns", () => {
+test("Stage 4 (3A): Entry window admits 09:35–11:59 ET & blocks >= 12:00 ET (11:30 ET half-day); strict VWAP cross <= 15m admitted & > 15m blocked", () => {
   const regDate = "2026-11-23";
-  assert.equal(ENTRY_CUTOFF_MINS, 605);
+  assert.equal(ENTRY_CUTOFF_MINS, 720);
   const bounds = getSessionBoundsEt(regDate);
   assert.equal(bounds.entryStartMins, 575);
-  assert.equal(bounds.entryCutoffMins, 605);
+  assert.equal(bounds.entryCutoffMins, 720);
 
-  // Opening drive (09:35-10:04 ET) admitted; 10:05 ET+ strictly blocked
+  // Morning window (09:35-11:59 ET) admitted; 12:00 ET+ strictly blocked
   assert.equal(isWithinEntryWindow(575, regDate), true); // 09:35 ET
-  assert.equal(isWithinEntryWindow(580, regDate), true); // 09:40 ET
-  assert.equal(isWithinEntryWindow(604, regDate), true); // 10:04 ET
-  assert.equal(isWithinEntryWindow(605, regDate), false); // 10:05 ET blocked
+  assert.equal(isWithinEntryWindow(605, regDate), true); // 10:05 ET
+  assert.equal(isWithinEntryWindow(719, regDate), true); // 11:59 ET
   assert.equal(isWithinEntryWindow(720, regDate), false); // 12:00 ET blocked
 
-  // Portfolio governor enforces exact same < 10:05 ET cutoff across SPY/QQQ
+  // Early-close half-day (Black Friday) caps at 11:30 ET (690)
+  const bfBounds = getSessionBoundsEt("2026-11-27");
+  assert.equal(bfBounds.entryCutoffMins, 690);
+  assert.equal(isWithinEntryWindow(689, "2026-11-27"), true);
+  assert.equal(isWithinEntryWindow(690, "2026-11-27"), false);
+
+  // Portfolio governor enforces exact same < 12:00 ET cutoff across SPY/QQQ/IWM
   const emptyStore: DailyTradeStore = {
     date: regDate,
     activePositions: {},
@@ -374,23 +379,23 @@ test("Stage 4 (3A): Entry window admits 09:35–10:04 ET (opening drive) & block
     alerts: [],
     prevSpotPrices: {},
   };
-  const openDriveGov = evaluatePortfolioGovernor({
+  const morningGov = evaluatePortfolioGovernor({
     store: emptyStore,
-    nowTs: Math.floor(Date.parse("2026-11-23T14:40:00Z") / 1000), // 09:40 EST
-    etTotalMinutes: 580,
+    nowTs: Math.floor(Date.parse("2026-11-23T15:35:00Z") / 1000), // 10:35 EST
+    etTotalMinutes: 635,
     sessionDate: regDate,
     candidateDirection: "CALL",
   });
-  assert.equal(openDriveGov.canOpenNewPosition, true, "09:40 ET opening drive must be admitted");
+  assert.equal(morningGov.canOpenNewPosition, true, "10:35 ET morning session must be admitted");
 
   const cutoffGov = evaluatePortfolioGovernor({
     store: emptyStore,
-    nowTs: Math.floor(Date.parse("2026-11-23T15:05:00Z") / 1000), // 10:05 EST
-    etTotalMinutes: 605,
+    nowTs: Math.floor(Date.parse("2026-11-23T17:00:00Z") / 1000), // 12:00 EST
+    etTotalMinutes: 720,
     sessionDate: regDate,
     candidateDirection: "CALL",
   });
-  assert.equal(cutoffGov.canOpenNewPosition, false, "10:05 ET must be strictly blocked");
+  assert.equal(cutoffGov.canOpenNewPosition, false, "12:00 ET must be strictly blocked");
 
   // Strict Flow VWAP cross lag <= 15m vs stale > 15m (immune to noisy green/red bar turns)
   assert.equal(MAX_BTO_ENTRY_LAG_MINS, 15);
@@ -542,13 +547,13 @@ test("Stage 4 (3A): Entry window admits 09:35–10:04 ET (opening drive) & block
     },
     divergence5m: "BULL",
     divergence30m: "NO",
-    etTotalMinutes: 600,
+    etTotalMinutes: 605,
     nowTs: t1005,
     sessionDate: regDate,
     isPhase2ReclaimWindow: false,
     sameTickerClosedCount: 0,
   });
-  assert.equal(freshAdmitted.candidateBto?.contractType, "CALL", "Fresh <= 15m Flow VWAP polarity cross must admit BTO");
+  assert.equal(freshAdmitted.candidateBto?.contractType, "CALL", "Fresh <= 15m Flow VWAP polarity cross at 10:05 ET must admit BTO");
 
   // Same fresh setup at >= 12:00 ET (etTotalMinutes = 720) -> MUST BE BLOCKED
   const noonBlocked = evaluateBtoCandidateSetup({
@@ -616,7 +621,7 @@ test("Stage 4 (4B): Cross-ticker NetEV(K,T) tie-breaker picks highest NetEV acro
   await withTempCacheDir(async () => {
     const date = "2026-11-23";
     const nextExp = "2026-11-24";
-    const barTs = Math.floor(Date.parse("2026-11-23T14:55:00Z") / 1000); // 09:55 EST (inside < 10:05 ET opening drive)
+    const barTs = Math.floor(Date.parse("2026-11-23T14:55:00Z") / 1000); // 09:55 EST (inside < 12:00 ET morning window)
     saveTradeStore({
       date,
       activePositions: {},
@@ -1097,7 +1102,7 @@ test("Stage 4 (6A): Promotion readiness validates 10 consecutive RTH sessions OR
 // P0 REGRESSION: NO_LIVE_CHAIN MUST NEVER STARVE CALL SETUPS ON FLAT-OI CHAINS
 // ============================================================================
 
-test("Stage 4 (P0 Fix): NO_LIVE_CHAIN with flat-OI chain never synthesizes ATM callWall and admits SPY/QQQ CALL setups inside 09:35-10:04 ET", async () => {
+test("Stage 4 (P0 Fix): NO_LIVE_CHAIN with flat-OI chain never synthesizes ATM callWall and admits SPY/QQQ CALL setups inside 09:35-11:59 ET", async () => {
   await withTempCacheDir(async () => {
     const date = "2026-11-23";
     const nextExp = "2026-11-24";

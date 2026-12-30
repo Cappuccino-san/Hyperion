@@ -2,8 +2,8 @@
  * CLI Verification Script: Discord #trade-signals BTO & STC Dispatch Suite
  *
  * Usage:
- *   npx tsx scripts/testDiscordSignalDispatch.ts          # Dry-run payload + firewall verification (zero network, zero .cache writes)
- *   npx tsx scripts/testDiscordSignalDispatch.ts --live   # Live Discord webhook reachability test across BTO & STC embeds
+ *   npx tsx scripts/testDiscordSignalDispatch.ts        # Dry-run payload + firewall verification (zero network, zero .cache writes)
+ *   npx tsx scripts/testDiscordSignalDispatch.ts --live # Live Discord webhook reachability test across BTO & STC embeds
  */
 
 import fs from "fs";
@@ -265,23 +265,30 @@ function buildScenarioAlerts(nowSec: number): Array<{ label: string; expectBlock
       },
     },
     {
-      label: "10. IWM & NVDA Non-Allowlisted Ticker Firewall",
-      expectBlocked: true,
+      label: "10. IWM PAPER_SHADOW BTO (Allowlisted)",
       alert: {
         ...base,
-        id: `verify-iwm-blocked-${nowSec}`,
+        id: `verify-iwm-bto-${nowSec}`,
         ticker: "IWM",
         action: "BUY_TO_OPEN",
         contractType: "CALL",
-        contractLabel: "IWM 261116 272C",
+        contractLabel: "IWM 261116 272C (Tomorrow, Mon Nov 16 (1 DTE) · $0.68)",
         strike: 272,
-        spotPrice: 272.25,
-        btoSpotPrice: 272.25,
+        spotPrice: 271.25,
+        btoSpotPrice: 271.25,
+        target1Spot: 273.50,
+        target2Spot: 275.25,
+        stopLossSpot: 270.00,
+        optionMid: 0.68,
+        optionBid: 0.66,
+        optionAsk: 0.70,
+        btoOptionMid: 0.68,
+        totalOutlay: 70,
         executionMode: "PAPER_SHADOW",
-        setupName: "Non-Allowlisted Ticker Guard Test",
-        reason: "Must stay blocked (Option A: SPY+QQQ only)",
+        setupName: "SMA34 + FlowVWAP Trend Pullback [BTO CALL]",
+        reason: "IWM allowlist verification",
         status: "OPEN",
-        message: "Blocked IWM test",
+        message: "🟢 BUY TO OPEN (1x @ $0.70) · IWM 261116 272C @ $271.25",
       },
     },
     {
@@ -313,7 +320,7 @@ async function main(): Promise<void> {
   const masked = webhookUrl.replace(/(webhooks\/\d+\/)[^?]+/, "$1***");
 
   console.log("================================================================================");
-  console.log(`  HYPERION DISCORD BTO/STC VERIFICATION (${isLive ? "LIVE DISPATCH" : "DRY-RUN"})`);
+  console.log(`   HYPERION DISCORD BTO/STC VERIFICATION (${isLive ? "LIVE DISPATCH" : "DRY-RUN"})`);
   console.log("================================================================================");
   console.log(`Webhook (${source}): ${masked || "(unset)"}`);
   assert.ok(webhookUrl.startsWith("https://discord.com/api/webhooks/"), "Valid Discord webhook URL required");
@@ -376,7 +383,7 @@ async function main(): Promise<void> {
     globalThis.fetch = originalFetch;
   }
 
-  console.log("\nAll 8 Discord BTO/STC & Backfill Silence checks passed with zero .cache/active-trades-*.json writes.");
+  console.log("\nAll 11 Discord BTO/STC & Backfill Silence checks passed with zero .cache/active-trades-*.json writes.");
 }
 
 main().catch((err) => {

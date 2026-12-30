@@ -23,8 +23,8 @@ export const CONTINUATION_MIN_PROFIT_PCT = 10;
 export const CONTINUATION_MIN_PROFIT_R = 0.25;
 export const CONTINUATION_COOLDOWN_SEC = 900; // 15 minutes
 export const SHAKEOUT_COOLDOWN_SEC = 900; // 15 minutes
-/** Opening-drive BTO entry cutoff: < 10:05 ET (09:35-10:04 ET, eliminating post-10:05 vol-collapse chop) */
-export const MORNING_ENTRY_CUTOFF_EXCLUSIVE_MINS = 605;
+/** Morning-session BTO entry cutoff: < 12:00 ET (09:35-11:59 ET; matches 250-day chronological benchmark winner) */
+export const MORNING_ENTRY_CUTOFF_EXCLUSIVE_MINS = 720;
 
 export type PortfolioBlockReason =
   | "ACTIVE_SLOT_OCCUPIED"
@@ -186,7 +186,7 @@ export function evaluatePortfolioGovernor(
   const isWithinRthEntryWindow =
     etTotalMinutes >= sessionBounds.entryStartMins &&
     etTotalMinutes < MORNING_ENTRY_CUTOFF_EXCLUSIVE_MINS &&
-    etTotalMinutes <= sessionBounds.entryCutoffMins;
+    etTotalMinutes < sessionBounds.entryCutoffMins;
 
   let blockReason: PortfolioBlockReason | null = null;
   if (hasActiveSlot) {

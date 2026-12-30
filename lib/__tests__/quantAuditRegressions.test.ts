@@ -492,7 +492,7 @@ test("NYSE Calendar: 2026-11-27 Black Friday closes strictly at 13:00 ET & 2027 
   assert.equal(bf2026.isEarlyClose, true);
   assert.equal(bf2026.rthCloseMins, 780); // 13:00 ET
   assert.equal(bf2026.eodFlatMins, 775); // 12:55 ET
-  assert.equal(bf2026.entryCutoffMins, 605); // 10:05 ET opening-drive cutoff
+  assert.equal(bf2026.entryCutoffMins, 690); // 11:30 ET entry cutoff on half-day
 
   // Nov 27, 2026 is EST (UTC-5): 12:45 ET = 17:45 UTC, 13:05 ET = 18:05 UTC
   assert.equal(isMarketOpen(new Date("2026-11-27T17:45:00Z")).open, true);
@@ -852,7 +852,7 @@ test("Profit-Gated Continuation: >= +10% ratchet exit unlocks same-direction con
 
   const confirmed = evaluateLeg2StructuralGate({
     direction: "PUT",
-    etMins: 600, // 10:00 AM ET (19m elapsed, inside < 10:05 ET opening-drive window)
+    etMins: 600, // 10:00 AM ET (19m elapsed, inside < 12:00 ET morning window)
     nowTsSec: closedTs + 1140,
     spotPrice: 732.8,
     prevSpotPrice: 733.9,
@@ -1166,7 +1166,7 @@ test("2026-11-27 SPY 728C: -2.44% ratchet scratch unlocks same-direction CALL co
   assert.equal(negativeFluxGate.allowed, false, "Bearish/negative flux must block CALL shakeout recovery");
 
   // >= 15m cooldown + strong bullish advection (below overhead zeroGamma 730.1) must unlock
-  const reEntryTs = closedTs + 1080; // 10:00 AM ET (etTotalMinutes = 600 < 605 opening-drive cutoff)
+  const reEntryTs = closedTs + 1080; // 10:00 AM ET (etTotalMinutes = 600 < 690 Black Friday cutoff)
   const confirmedGate = evaluateLeg2StructuralGate({
     direction: "CALL",
     etMins: 600,
