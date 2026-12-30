@@ -106,14 +106,16 @@ function isPastEntryCutoff(etMins: number, bounds: SessionBoundsEt): boolean {
 }
 
 const POLL_INTERVAL_MS = 20_000; // 20 seconds during RTH
-export const DEFAULT_WATCH_TICKERS = ["SPY", "QQQ"] as const;
+export const DEFAULT_WATCH_TICKERS = ["SPY", "QQQ", "IWM"] as const;
 
 export function isAllowedAutonomousTicker(rawTicker?: string): boolean {
   const cleaned = (rawTicker || "").trim().toUpperCase().replace(/^\$/, "");
-  return cleaned === "SPY" || cleaned === "QQQ";
+  return cleaned === "SPY" || cleaned === "QQQ" || cleaned === "IWM";
 }
 const MAX_TRACKED_TICKERS = 8;
 const TRACKED_TICKER_TTL_MS = 4 * 60 * 60_000;
+void MAX_TRACKED_TICKERS;
+void TRACKED_TICKER_TTL_MS;
 
 interface LiveBotGlobalState {
   intervalId: ReturnType<typeof setInterval> | null;
@@ -135,6 +137,7 @@ interface LiveBotGlobalState {
   sessionDateEt: string;
   dispatchedCount: number;
   activeTrackedTickers: Map<string, number>;
+  lastVetoLogBucketByTicker?: Record<string, string>;
   runtimeExecutionModeOverride?: ExecutionMode | null;
   circuitBreakerDemotedAtMs?: number;
   circuitBreakerDemotionReason?: string | null;
@@ -143,6 +146,19 @@ interface LiveBotGlobalState {
   lastDealerFlowTapeGraduation?: DealerFlowTapeGraduationReport | null;
   lastGovernanceEvalDateEt?: string | null;
   lastGovernanceEvalAtMs?: number;
+}
+
+function logThrottledVeto(
+  botState: LiveBotGlobalState,
+  ticker: string,
+  barBucketKey: string,
+  detail: string
+): void {
+  const map = (botState.lastVetoLogBucketByTicker ??= {});
+  const dedupKey = `${barBucketKey}:${detail}`;
+  if (map[ticker] === dedupKey) return;
+  map[ticker] = dedupKey;
+  console.log(`[LiveBotDaemon] VETO ${ticker} (${barBucketKey}): ${detail}`);
 }
 
 declare global {
@@ -648,6 +664,8 @@ export async function runLiveBotTick(): Promise<void> {
   }
 
   if (rthOpen && !hasStrandedOpen && isPastEntryCutoff(startClock.etMins, startBounds)) {
+    // Keep 1-minute Dealer-Flow Tape recording active across post-cutoff RTH even while flat
+    void triggerDealerFlowTapeSweep().catch(() => {});
     if (hasWebhook) {
       await flushPendingDiscordAlerts({ webhookUrl }).catch(() => 0);
     }
@@ -678,6 +696,7 @@ export async function runLiveBotTick(): Promise<void> {
       if (botState.sessionDateEt !== todayStr) {
         botState.sessionDateEt = todayStr;
         botState.dispatchedCount = 0;
+        botState.lastVetoLogBucketByTicker = {};
       }
 
       const store = loadTradeStore();
@@ -791,6 +810,7 @@ export async function runLiveBotTick(): Promise<void> {
       }
       if (!botState.isStopped) botState.lastStatus = "FLAT_EVAL_BTO";
       const nowTs = Math.floor(Date.now() / 1000);
+      const barBucketKey = `${todayStr}:${Math.floor(nowClock.etMins / 5) * 5}`;
       const trackedTickers = getActiveTrackedTickers();
       let evaluatedAny = false;
       interface StagedCrossTickerCandidate extends BtoCandidatePreviewResult {
@@ -818,6 +838,12 @@ export async function runLiveBotTick(): Promise<void> {
           sessionDate: todayStr,
         });
         if (!govDecision.canOpenNewPosition) {
+          logThrottledVeto(
+            botState,
+            ticker,
+            barBucketKey,
+            `GOVERNOR_${govDecision.blockReason ?? "BLOCKED"}`
+          );
           if (govDecision.hasActiveSlot || govDecision.isKillSwitchHit) {
             break;
           }
@@ -996,6 +1022,12 @@ export async function runLiveBotTick(): Promise<void> {
 
         if (effectivePolicy?.standAsideVetoReason) {
           blockedReasonStatus = "SUPERVISOR_STAND_ASIDE";
+          logThrottledVeto(
+            botState,
+            ticker,
+            barBucketKey,
+            `SUPERVISOR_STAND_ASIDE (${effectivePolicy.standAsideVetoReason})`
+          );
           continue;
         }
 
@@ -1006,6 +1038,12 @@ export async function runLiveBotTick(): Promise<void> {
             : 0;
         if (contracts.length === 0 || resolvedSpot <= 0 || spotLagPct > 0.0035) {
           blockedReasonStatus = "STALE_QUOTE_BTO_BLOCKED";
+          logThrottledVeto(
+            botState,
+            ticker,
+            barBucketKey,
+            `STALE_QUOTE_BTO_BLOCKED (contracts=${contracts.length}, spot=${resolvedSpot.toFixed(2)}, spotLagPct=${(spotLagPct * 100).toFixed(2)}%)`
+          );
           continue;
         }
 
@@ -1043,6 +1081,13 @@ export async function runLiveBotTick(): Promise<void> {
             ...preview,
             evalParams,
           });
+        } else {
+          logThrottledVeto(
+            botState,
+            ticker,
+            barBucketKey,
+            `${preview.rejectionReason ?? "INELIGIBLE"} (spot=$${resolvedSpot.toFixed(2)}, setup=${preview.setupName ?? "none"})`
+          );
         }
       }
 

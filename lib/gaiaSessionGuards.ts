@@ -9,7 +9,7 @@
 // Minutes from midnight ET
 export const RTH_OPEN_MINS = 570; // 09:30 ET
 export const ENTRY_START_MINS = 575; // 09:35 ET (first 5m candle closed)
-export const ENTRY_CUTOFF_MINS = 605; // 10:05 ET (opening-drive BTO cutoff; strictly < 10:05 ET -> 09:35-10:04 ET)
+export const ENTRY_CUTOFF_MINS = 720; // 12:00 ET (morning-session BTO cutoff; strictly < 12:00 ET -> 09:35-11:59 ET)
 export const EOD_FORCE_FLAT_MINS = 955; // 15:55 ET (hard MOC flat)
 export const RTH_CLOSE_MINS = 960; // 16:00 ET (after-hours firewall)
 
@@ -355,7 +355,7 @@ export function getSessionBoundsEt(etDate?: string): SessionBoundsEt {
       isEarlyClose: true,
       rthOpenMins: RTH_OPEN_MINS,
       entryStartMins: ENTRY_START_MINS,
-      entryCutoffMins: Math.min(ENTRY_CUTOFF_MINS, earlyCloseMins - 90), // 10:05 ET (605)
+      entryCutoffMins: Math.min(ENTRY_CUTOFF_MINS, earlyCloseMins - 90), // 11:30 ET (690)
       eodFlatMins: earlyCloseMins - 5, // 12:55 ET (775)
       rthCloseMins: earlyCloseMins, // 13:00 ET (780)
     };
@@ -387,6 +387,7 @@ export function formatEtMinsAsTimeString(mins: number): string {
 }
 
 const EOD_FORCE_FLAT_SECS = EOD_FORCE_FLAT_MINS * 60;
+void EOD_FORCE_FLAT_SECS;
 
 const ET_PARTS = new Intl.DateTimeFormat("en-US", {
   timeZone: "America/New_York",
@@ -478,4 +479,3 @@ export function resolveRealCandles<T>(candles?: T[] | null, bars?: T[] | null): 
   if (Array.isArray(bars) && bars.length > 0) return bars;
   return [];
 }
-
